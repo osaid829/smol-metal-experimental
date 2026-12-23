@@ -32,9 +32,8 @@ static bool dequant_tensor_f32(const smol::GGUFFile & gf, const smol::TensorInfo
     const int64_t nrows = ti.ne[1] * ti.ne[2] * ti.ne[3];
     out.resize((size_t) ne0 * (size_t) nrows);
     std::vector<uint8_t> raw(ti.nbytes);
-    if (pread(gf.fd_nocache, raw.data(), ti.nbytes, (off_t) ti.file_off) != (ssize_t) ti.nbytes) {
-        if (pread(gf.fd_cached, raw.data(), ti.nbytes, (off_t) ti.file_off) != (ssize_t) ti.nbytes) return false;
-    }
+    // Use shard-aware read
+    if (gf.read_tensor_raw(ti, 0, raw.data(), ti.nbytes) != ti.nbytes) return false;
     const auto to_f = ggml_get_type_traits(ti.type)->to_float;
     if (ti.type == GGML_TYPE_F32) {
         memcpy(out.data(), raw.data(), ti.nbytes);
@@ -79,6 +78,10 @@ int main(int argc, char ** argv) {
     std::string err;
     if (!gf.open(model_path, err)) {
         fprintf(stderr, "error: %s\n", err.c_str());
+        return 1;
+    }
+    if (gf.is_split()) {
+        fprintf(stderr, "smol-scan: split GGUF not supported (use single-file GGUF for comprehensive scanning)\n");
         return 1;
     }
 
@@ -274,9 +277,10 @@ int main(int argc, char ** argv) {
             int n_neuron_sampled = 0;
 
             for (int e = 0; e < n_expert; ++e) {
-                pread(gf.fd_nocache, g_raw.data(), g_eb, (off_t)(t_g->file_off + (uint64_t)e * g_eb));
-                pread(gf.fd_nocache, u_raw.data(), u_eb, (off_t)(t_u->file_off + (uint64_t)e * u_eb));
-                pread(gf.fd_nocache, d_raw.data(), d_eb, (off_t)(t_dn->file_off + (uint64_t)e * d_eb));
+                // Use shard-aware read
+                gf.read_tensor_raw(*t_g, static_cast<uint64_t>(e) * g_eb, g_raw.data(), g_eb);
+                gf.read_tensor_raw(*t_u, static_cast<uint64_t>(e) * u_eb, u_raw.data(), u_eb);
+                gf.read_tensor_raw(*t_dn, static_cast<uint64_t>(e) * d_eb, d_raw.data(), d_eb);
 
                 double f2 = 0.0;
                 uint64_t zeros = 0, elems = 0;
@@ -399,7 +403,8 @@ int main(int argc, char ** argv) {
         for (int r0 = 0; r0 < lm_rows; r0 += CHUNK) {
             const int nr = std::min(CHUNK, lm_rows - r0);
             const size_t nb = (size_t) nr * tlm->row_bytes;
-            pread(gf.fd_nocache, raw.data(), nb, (off_t)(tlm->file_off + (uint64_t)r0 * tlm->row_bytes));
+            // Use shard-aware read
+            gf.read_tensor_raw(*tlm, static_cast<uint64_t>(r0) * tlm->row_bytes, raw.data(), nb);
             for (int i = 0; i < nr; ++i) {
                 float * dst = blk.data() + (size_t) i * D;
                 to_f(raw.data() + (size_t) i * tlm->row_bytes, dst, D);
@@ -463,7 +468,8 @@ int main(int argc, char ** argv) {
         int64_t z_tot = 0, e_tot = 0;
         for (int i = 0; i < ns; ++i) {
             int64_t r = ((int64_t) i * n_rows) / ns;
-            pread(gf.fd_nocache, raw.data(), tple->row_bytes, (off_t)(tple->file_off + (uint64_t)r * tple->row_bytes));
+            // Use shard-aware read
+            gf.read_tensor_raw(*tple, static_cast<uint64_t>(r) * tple->row_bytes, raw.data(), tple->row_bytes);
             to_f(raw.data(), frow.data(), D);
             double s = 0.0;
             for (int64_t j = 0; j < D; ++j) { s += (double)frow[j]*frow[j]; if (fabsf(frow[j]) < 1e-5f) z_tot++; }

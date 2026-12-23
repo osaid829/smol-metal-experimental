@@ -8,3 +8,14 @@ build/
 __pycache__/
 .vscode/
 .idea/
+
+# Local models, qualification output and generated artifacts
+models/
+qual_logs*/
+qual_results*.jsonl
+*.jsonl
+*.gguf
+*.q4pack
+*.safetensors
+.env
+.env.*

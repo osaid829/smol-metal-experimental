@@ -21,6 +21,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <numeric>
 #include <string>
@@ -329,8 +330,8 @@ public:
                 }
                 // Sort by file offset for sequential NVMe prefetch throughput
                 std::sort(batch.begin(), batch.end(), [&](const auto & a, const auto & b) {
-                    const uint64_t oa = ecache.layers[a.first].gu_off + (uint64_t) a.second * ecache.layers[a.first].gu_bytes;
-                    const uint64_t ob = ecache.layers[b.first].gu_off + (uint64_t) b.second * ecache.layers[b.first].gu_bytes;
+                    uint64_t oa = ecache.layers[a.first].gu_off + static_cast<uint64_t>(a.second) * ecache.layers[a.first].gu_bytes;
+                    uint64_t ob = ecache.layers[b.first].gu_off + static_cast<uint64_t>(b.second) * ecache.layers[b.first].gu_bytes;
                     return oa < ob;
                 });
                 for (const auto & [il, ex] : batch) {
@@ -345,15 +346,21 @@ public:
                     bool ok = ecache.read_expert_from_pack(il, ex, se.gu.data(),
                                                            gr.split_gu ? se.up.data() : nullptr, se.dn.data());
                     if (!ok) {
-                        ok = pread(gguf.fd_nocache, se.gu.data(), gr.gu_bytes,
-                                   (off_t) (d.gu_off + (uint64_t) ex * d.gu_bytes)) == (ssize_t) gr.gu_bytes;
-                        if (ok && gr.split_gu) {
-                            ok = pread(gguf.fd_nocache, se.up.data(), gr.up_bytes,
-                                       (off_t) (d.up_off + (uint64_t) ex * d.up_bytes)) == (ssize_t) gr.up_bytes;
+                        // Use shard-aware read for split GGUF
+                        const auto * ti_gu = gguf.find("blk." + std::to_string(il) + ".ffn_gate_up_exps.weight");
+                        const auto * ti_g  = gguf.find("blk." + std::to_string(il) + ".ffn_gate_exps.weight");
+                        const auto * ti_u  = gguf.find("blk." + std::to_string(il) + ".ffn_up_exps.weight");
+                        const auto * ti_dn = gguf.find("blk." + std::to_string(il) + ".ffn_down_exps.weight");
+                        if (ti_gu) {
+                            ok = gguf.read_tensor_raw(*ti_gu, static_cast<uint64_t>(ex) * d.gu_bytes, se.gu.data(), d.gu_bytes) == d.gu_bytes;
+                        } else if (ti_g && ti_u) {
+                            ok = gguf.read_tensor_raw(*ti_g, static_cast<uint64_t>(ex) * d.gu_bytes, se.gu.data(), d.gu_bytes) == d.gu_bytes;
+                            if (ok) {
+                                ok = gguf.read_tensor_raw(*ti_u, static_cast<uint64_t>(ex) * d.up_bytes, se.up.data(), d.up_bytes) == d.up_bytes;
+                            }
                         }
-                        if (ok) {
-                            ok = pread(gguf.fd_nocache, se.dn.data(), gr.dn_bytes,
-                                       (off_t) (d.dn_off + (uint64_t) ex * d.dn_bytes)) == (ssize_t) gr.dn_bytes;
+                        if (ok && ti_dn) {
+                            ok = gguf.read_tensor_raw(*ti_dn, static_cast<uint64_t>(ex) * d.dn_bytes, se.dn.data(), d.dn_bytes) == d.dn_bytes;
                         }
                     }
                     if (ok) {
@@ -390,7 +397,23 @@ public:
         UB = std::max(1, opt.ubatch);
         io.start(opt.io_threads);
 
-        if (!gguf.open(opt.model, err)) return false;
+        // Discover split GGUF shards (backward compatible with single file)
+        std::vector<std::string> shard_paths = GGUFFile::discover_shards(opt.model);
+        if (shard_paths.empty()) {
+            err = "no GGUF shards found at: " + opt.model;
+            return false;
+        }
+        if (opt.verbose) {
+            fprintf(stderr, "smol: discovered %zu GGUF shard(s)\n", shard_paths.size());
+            for (size_t i = 0; i < shard_paths.size(); ++i) {
+                fprintf(stderr, "  shard %zu: %s\n", i, shard_paths[i].c_str());
+            }
+        }
+
+        if (!gguf.open_shards(shard_paths, err)) return false;
+
+        // Initialize per-shard MTLIO handles
+        if (!rt.init_mtlio_shards(shard_paths, opt.verbose, err)) return false;
 
         // 1. Parse Qwen4 hyperparameters from GGUF metadata
         const std::string arch = gguf.get_str("general.architecture", "qwen4exp");
@@ -469,7 +492,8 @@ public:
         }
         if (const auto * ps = gguf.find("per_layer_token_embd.scale")) {
             float sc = 1.0f;
-            if (pread(gguf.fd_cached, &sc, sizeof(float), (off_t) ps->file_off) == sizeof(float)) ple_scale = sc;
+            // Use shard-aware read
+            if (gguf.read_tensor_raw(*ps, 0, &sc, sizeof(float)) == sizeof(float)) ple_scale = sc;
         }
 
         // Collect resident tensors into a single page-aligned Metal buffer
@@ -663,17 +687,21 @@ public:
                 ed.dn_type  = t_dn->type;
                 ed.dn_bytes = t_dn->nbytes / (size_t) hp.n_expert;
                 ed.dn_off   = t_dn->file_off;
+                ed.dn_shard = t_dn->shard_idx;
                 if (t_gu) {
                     ed.gu_type  = t_gu->type;
                     ed.gu_bytes = t_gu->nbytes / (size_t) hp.n_expert;
                     ed.gu_off   = t_gu->file_off;
+                    ed.gu_shard = t_gu->shard_idx;
                 } else {
                     ed.gu_type  = t_g->type;
                     ed.up_type  = t_u->type;
                     ed.gu_bytes = t_g->nbytes / (size_t) hp.n_expert;
                     ed.gu_off   = t_g->file_off;
+                    ed.gu_shard = t_g->shard_idx;
                     ed.up_bytes = t_u->nbytes / (size_t) hp.n_expert;
                     ed.up_off   = t_u->file_off;
+                    ed.up_shard = t_u->shard_idx;
                 }
             }
         }
@@ -685,14 +713,22 @@ public:
         rjobs.reserve(res_list.size());
         for (const auto & item : res_list) {
             if (item.conv_mode == 0) {
-                rjobs.push_back({gguf.fd_nocache, item.src_off, item.src_bytes, (uint8_t *) res.contents + item.dst->buf_off, nullptr});
+                // Resident tensors: use their actual owning shard
+                const int fd = (item.dst->shard_idx >= 0 && item.dst->shard_idx < gguf.num_shards())
+                    ? gguf.get_shard(item.dst->shard_idx)->fd_nocache : -1;
+                if (fd >= 0) {
+                    rjobs.push_back({fd, item.src_off, item.src_bytes, static_cast<uint8_t *>(res.contents) + item.dst->buf_off, nullptr});
+                }
             }
         }
         if (!io.run_all(rjobs)) { err = "failed reading resident weights from GGUF"; return false; }
         for (const auto & item : res_list) {
             if (item.conv_mode != 0) {
                 std::vector<uint8_t> raw(item.src_bytes);
-                if (pread(gguf.fd_cached, raw.data(), item.src_bytes, (off_t) item.src_off) != (ssize_t) item.src_bytes) {
+                // Resident tensors: use their actual owning shard
+                const int fd = (item.dst->shard_idx >= 0 && item.dst->shard_idx < gguf.num_shards())
+                    ? gguf.get_shard(item.dst->shard_idx)->fd_cached : -1;
+                if (fd < 0 || pread(fd, raw.data(), item.src_bytes, static_cast<off_t>(item.src_off)) != static_cast<ssize_t>(item.src_bytes)) {
                     err = "failed reading converted tensor: " + item.dst->name;
                     return false;
                 }
@@ -753,6 +789,22 @@ public:
 
         // 4. Initialize generalized RAM+SSD ExpertCache (+ auto-detected .q4pack sequential pre-warm or calib pre-warm!)
         if (!ecache.init(rt, hp.n_layer, hp.n_expert, exp_descs, opt.cache_mib, opt.verbose, err)) return false;
+
+        // Configure split-GGUF shard file descriptors and MTLIO handles for ExpertCache
+        std::vector<int> shard_fd_nocache, shard_fd_cached;
+        std::vector<MTLIOShard *> io_shards;
+        for (int si = 0; si < gguf.num_shards(); ++si) {
+            const auto * shard = gguf.get_shard(si);
+            if (shard) {
+                shard_fd_nocache.push_back(shard->fd_nocache);
+                shard_fd_cached.push_back(shard->fd_cached);
+            }
+            if (si < static_cast<int>(rt.io_shards.size())) {
+                io_shards.push_back(&rt.io_shards[si]);
+            }
+        }
+        ecache.set_shard_fds(shard_fd_nocache, shard_fd_cached);
+        ecache.set_io_shards(io_shards);
         bool cache_prewarmed = false;
         const char * pack_env = getenv("SMOL_EXPERT_PACK");
         if (pack_env) {
@@ -804,7 +856,7 @@ public:
                             for (int i = 0; i < take; ++i) warm_pairs.push_back(cands[i].second);
                         }
                         Stats dummy_st;
-                        ecache.fetch_multi(rt, io, gguf.fd_nocache, warm_pairs, dummy_st);
+                        ecache.fetch_multi(rt, io, warm_pairs, dummy_st);
                         // Give warmed entries gentle initial LFU score so active prompt experts easily beat cold pre-warmed ones
                         for (auto & gr : ecache.groups) {
                             for (float & sc : gr.lfu_score) if (sc > 0.0f) sc = 0.25f;
@@ -2192,7 +2244,7 @@ public:
                 const double t_i0 = prof ? now_s() : 0.0;
                 if (n_need > 0) {
                     int32_t fetched_sl[16];
-                    ecache.fetch(rt, io, gguf.fd_nocache, il, need_ex, n_need, fetched_sl, st, &io_ev, &io_cb);
+                    ecache.fetch(rt, io, il, need_ex, n_need, fetched_sl, st, &io_ev, &io_cb);
                     for (int j = 0; j < n_need; ++j) sel_sl[need_k[j]] = fetched_sl[j];
                     pf_need += n_need;
                 }
@@ -2204,7 +2256,14 @@ public:
                 for (int k = 0; k < hp.n_expert_used; ++k) sel_wt[k] = (sel_sl[k] >= 0) ? (p[k] * inv) : 0.0f;
 
                 id<MTLCommandBuffer> cb2 = [rt.queue commandBuffer];
-                if (io_ev > 0 && rt.ev_io) [cb2 encodeWaitForEvent:rt.ev_io value:io_ev];
+                if (io_ev > 0) {
+                    // Wait on all shards that have MTLIO events (cross-shard support)
+                    for (auto & shard_io : rt.io_shards) {
+                        if (shard_io.ev_io) {
+                            [cb2 encodeWaitForEvent:shard_io.ev_io value:io_ev];
+                        }
+                    }
+                }
                 id<MTLComputeCommandEncoder> enc2 = new_enc(cb2);
                 const auto & gr = ecache.groups[ecache.layers[il].group];
                 proj_ind(enc2, gr.gu_type, hp.n_embd, hp.n_ff_exp, gr.gu_bank, gr.gu_bytes, b_cur, 0, b_gu);
@@ -2448,7 +2507,6 @@ public:
                 std::vector<int32_t> slots(uniq.size(), -1);
                 uint64_t io_ev = 0;
                 id<MTLIOCommandBuffer> io_cb = nil;
-                const int pf_fd = (pf_io_mode == 2) ? gguf.fd_cached : gguf.fd_nocache;
                 int n_miss_u = 0;
                 {
                     const int32_t * smp_chk = ecache.slot_map_ptr() + (size_t) il * hp.n_expert;
@@ -2478,8 +2536,8 @@ public:
                         for (size_t k = 0; k < w1_idx.size(); ++k) { w1_ex[k] = uniq[w1_idx[k]]; in_w1[w1_idx[k]] = 1; }
                         const uint64_t m_b = st.misses;
                         const double t_i0 = prof ? now_s() : 0.0;
-                        ecache.fetch(rt, io, pf_fd, il, w1_ex.data(), (int) w1_ex.size(), w1_sl.data(), st);
-                        if (prof) { pf_io += now_s() - t_i0; pf_misses += (int) (st.misses - m_b); }
+                        ecache.fetch(rt, io, il, w1_ex.data(), static_cast<int>(w1_ex.size()), w1_sl.data(), st);
+                        if (prof) { pf_io += now_s() - t_i0; pf_misses += static_cast<int>(st.misses - m_b); }
                         for (size_t k = 0; k < w1_idx.size(); ++k) slots[w1_idx[k]] = w1_sl[k];
 
                         // Launch Wave 1 + shared expert on GPU ASYNC while CPU/IOPool reads Wave 2!
@@ -2532,16 +2590,16 @@ public:
                         for (size_t k = 0; k < w2_idx.size(); ++k) w2_ex[k] = uniq[w2_idx[k]];
                         const uint64_t m_b = st.misses;
                         const double t_i0 = prof ? now_s() : 0.0;
-                        ecache.fetch(rt, io, pf_fd, il, w2_ex.data(), (int) w2_ex.size(), w2_sl.data(), st);
-                        if (prof) { pf_io += now_s() - t_i0; pf_misses += (int) (st.misses - m_b); }
+                        ecache.fetch(rt, io, il, w2_ex.data(), static_cast<int>(w2_ex.size()), w2_sl.data(), st);
+                        if (prof) { pf_io += now_s() - t_i0; pf_misses += static_cast<int>(st.misses - m_b); }
                         for (size_t k = 0; k < w2_idx.size(); ++k) slots[w2_idx[k]] = w2_sl[k];
                     }
                     if (cb_w1) [cb_w1 waitUntilCompleted];
                 } else {
                     const uint64_t m_before = st.misses;
                     const double t_i0 = prof ? now_s() : 0.0;
-                    ecache.fetch(rt, io, pf_fd, il, uniq.data(), (int) uniq.size(), slots.data(), st, &io_ev, &io_cb);
-                    if (prof) { pf_io += now_s() - t_i0; pf_misses += (int) (st.misses - m_before); }
+                    ecache.fetch(rt, io, il, uniq.data(), static_cast<int>(uniq.size()), slots.data(), st, &io_ev, &io_cb);
+                    if (prof) { pf_io += now_s() - t_i0; pf_misses += static_cast<int>(st.misses - m_before); }
                 }
 
                 // Dynamic Apple AMX (Accelerate cblas_sgemm) parallel prefill MoE offload (T >= 16)
@@ -2570,7 +2628,14 @@ public:
                 const bool use_amx = !amx_list.empty();
 
                 id<MTLCommandBuffer> cb2 = [rt.queue commandBuffer];
-                if (io_ev > 0 && rt.ev_io) [cb2 encodeWaitForEvent:rt.ev_io value:io_ev];
+                if (io_ev > 0) {
+                    // Wait on all shards that have MTLIO events (cross-shard support)
+                    for (auto & shard_io : rt.io_shards) {
+                        if (shard_io.ev_io) {
+                            [cb2 encodeWaitForEvent:shard_io.ev_io value:io_ev];
+                        }
+                    }
+                }
                 id<MTLComputeCommandEncoder> enc2 = new_enc(cb2);
                 for (size_t i = 0; i < uniq.size(); ++i) {
                     if (in_w1[i] || is_amx[i]) continue;
@@ -2663,8 +2728,19 @@ public:
                     st.n_cb++;
 
                     const double t_a0 = prof ? now_s() : 0.0;
-                    if (io_ev > 0 && rt.ev_io) {
-                        while (rt.ev_io.signaledValue < io_ev) std::this_thread::yield();
+                    if (io_ev > 0) {
+                        // Wait on all shards that have MTLIO events (cross-shard support)
+                        bool done = false;
+                        while (!done) {
+                            done = true;
+                            for (auto & shard_io : rt.io_shards) {
+                                if (shard_io.ev_io && shard_io.ev_io.signaledValue < io_ev) {
+                                    done = false;
+                                    break;
+                                }
+                            }
+                            if (!done) std::this_thread::yield();
+                        }
                     }
                     const double t_a1 = prof ? now_s() : 0.0;
                     if (prof) pf_io += t_a1 - t_a0;
@@ -2853,7 +2929,7 @@ public:
                     }
                 }
                 const double t_i0 = prof ? now_s() : 0.0;
-                ecache.fetch_multi(rt, io, gguf.fd_nocache, dom_batch, st);
+                ecache.fetch_multi(rt, io, dom_batch, st);
                 if (prof) pf_io += now_s() - t_i0;
                 pf_need += (int) dom_batch.size();
                 pf_retries++;

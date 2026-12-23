@@ -1071,9 +1071,10 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                         prompt_text += "<|message_model|><|content_text|>";
                         prefilled_nothink = true;
                     } else if (prompt_text.find("<|im_start|>assistant\n") != std::string::npos &&
-                               prompt_text.find("</think>") == std::string::npos) {
-                        prompt_text += "<think>\n\n</think>\n\n";
-                        prefilled_nothink = true;
+                                                   prompt_text.find("</think>") == std::string::npos &&
+                                                   st.eng.arch_name() != "qwen4exp") {
+                                            prompt_text += "\u95ee\u9898\n\n\u56de\u7b54\n\n";
+                                            prefilled_nothink = true;
                     }
                 }
             }
