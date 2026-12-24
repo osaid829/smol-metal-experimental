@@ -25,12 +25,52 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
+#include <memory>
+#include <algorithm>
 
 namespace smol {
+
+// Per-shard MTLIO handles (declared in namespace for visibility)
+struct MTLIOShard {
+    id<MTLIOCommandQueue> io_queue = nil;
+    id<MTLIOFileHandle>   io_file = nil;
+    id<MTLSharedEvent>    ev_io = nil;
+    uint64_t              ev_io_seq = 0;
+    std::string           path; // for debugging
+
+    MTLIOShard() = default;
+    MTLIOShard(MTLIOShard && other) noexcept
+        : io_queue(other.io_queue), io_file(other.io_file), ev_io(other.ev_io),
+          ev_io_seq(other.ev_io_seq), path(std::move(other.path)) {
+        other.io_queue = nil;
+        other.io_file = nil;
+        other.ev_io = nil;
+    }
+    MTLIOShard & operator=(MTLIOShard && other) noexcept {
+        if (this != &other) {
+            io_queue = other.io_queue;
+            io_file = other.io_file;
+            ev_io = other.ev_io;
+            ev_io_seq = other.ev_io_seq;
+            path = std::move(other.path);
+            other.io_queue = nil;
+            other.io_file = nil;
+            other.ev_io = nil;
+        }
+        return *this;
+    }
+    ~MTLIOShard() = default;
+};
 
 static inline double now_s() {
     using clk = std::chrono::steady_clock;
     return std::chrono::duration<double>(clk::now().time_since_epoch()).count();
+}
+
+// Explicit opt-in for two-wave prefill (D5): disabled unless SMOL_TWO_WAVE is non-zero.
+static inline bool smol_two_wave_enabled() {
+    const char * v = getenv("SMOL_TWO_WAVE");
+    return v && atoi(v) != 0;
 }
 
 // Persistent E-core SSD I/O pool (F_NOCACHE pread, never preempts Firestorm P-cores).
@@ -42,6 +82,7 @@ public:
         size_t             len = 0;
         uint8_t *          dst = nullptr;
         std::atomic<int> * counter = nullptr;
+        int *              failed_flag = nullptr; // optional per-job failure marker
     };
 
     void start(int n) {
@@ -86,14 +127,18 @@ public:
 
     bool run_all(std::vector<Job> & jobs) {
         if (jobs.empty()) return true;
-        std::atomic<int> c((int) jobs.size());
+        std::atomic<int> c(static_cast<int>(jobs.size()));
         for (auto & j : jobs) j.counter = &c;
         submit_batch(jobs, true);
         wait(&c);
-        return !failed;
+        bool ok = true;
+        for (const auto & j : jobs) {
+            if (j.failed_flag && *j.failed_flag) { ok = false; break; }
+        }
+        return ok;
     }
 
-    bool failed = false;
+    std::atomic<bool> failed{false};
 
 private:
     void run() {
@@ -111,9 +156,13 @@ private:
             }
             size_t got = 0;
             while (got < j.len) {
-                const ssize_t r = pread(j.fd, j.dst + got, j.len - got, (off_t) (j.off + got));
-                if (r <= 0) { failed = true; break; }
-                got += (size_t) r;
+                const ssize_t r = pread(j.fd, j.dst + got, j.len - got, static_cast<off_t>(j.off + got));
+                if (r <= 0) {
+                    failed.store(true, std::memory_order_relaxed);
+                    if (j.failed_flag) *j.failed_flag = 1;
+                    break;
+                }
+                got += static_cast<size_t>(r);
             }
             if (j.counter && j.counter->fetch_sub(1, std::memory_order_acq_rel) == 1) {
                 std::lock_guard<std::mutex> l(m);
@@ -134,13 +183,13 @@ struct MetalRuntime {
     id<MTLDevice>         dev = nil;
     id<MTLCommandQueue>   queue = nil;
     id<MTLLibrary>        lib = nil;
-    id<MTLIOCommandQueue> io_queue = nil;
-    id<MTLIOFileHandle>   io_file = nil;
-    id<MTLSharedEvent>    ev_io = nil;
-    uint64_t              ev_io_seq = 0;
 
-    bool use_mtlio       = !getenv("SMOL_MTLIO")       || atoi(getenv("SMOL_MTLIO")) != 0;
-    bool use_mtlio_event = !getenv("SMOL_MTLIO_EVENT") || atoi(getenv("SMOL_MTLIO_EVENT")) != 0;
+    // Per-shard MTLIO (shard 0 is metadata shard, may not have MTLIO if single-file)
+    std::vector<MTLIOShard> io_shards;
+
+    // Metal I/O is opt-in for correctness qualification (synchronous pread is the default).
+    bool use_mtlio       = getenv("SMOL_MTLIO")       && atoi(getenv("SMOL_MTLIO")) != 0;
+    bool use_mtlio_event = getenv("SMOL_MTLIO_EVENT") && atoi(getenv("SMOL_MTLIO_EVENT")) != 0;
     bool use_concurrent  = !getenv("SMOL_SERIAL")      || atoi(getenv("SMOL_SERIAL")) == 0;
     bool do_mlock        = true;
 
@@ -161,26 +210,11 @@ struct MetalRuntime {
         queue = [dev newCommandQueue];
         if (!queue) { err = "failed to create Metal command queue"; return false; }
 
-        ev_io = [dev newSharedEvent];
-        ev_io.signaledValue = 0;
-
+        // Initialize MTLIO for each shard that has a valid path
         if (use_mtlio && !model_path.empty()) {
             if (@available(macOS 13.0, *)) {
-                NSError * ioe = nil;
-                MTLIOCommandQueueDescriptor * iod = [MTLIOCommandQueueDescriptor new];
-                iod.type = MTLIOCommandQueueTypeConcurrent;
-                iod.priority = MTLIOPriorityHigh;
-                io_queue = [dev newIOCommandQueueWithDescriptor:iod error:&ioe];
-                if (io_queue) {
-                    NSURL * url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:model_path.c_str()]];
-                    io_file = [dev newIOFileHandleWithURL:url error:&ioe];
-                }
-                if (!io_queue || !io_file) {
-                    io_queue = nil; io_file = nil; use_mtlio = false;
-                } else if (verbose) {
-                    fprintf(stderr, "smol: MTLIOCommandQueue active (concurrent, high priority, SharedEvent=%d)\n",
-                            use_mtlio_event ? 1 : 0);
-                }
+                // For backward compat, model_path might be single file or first shard
+                // Actual shard paths will be set via init_mtlio_shards()
             } else {
                 use_mtlio = false;
             }
@@ -191,7 +225,7 @@ struct MetalRuntime {
         NSError * e = nil;
         for (const auto & sp : shader_paths) {
             NSString * s = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:sp.c_str()]
-                                                     encoding:NSUTF8StringEncoding error:&e];
+                                             encoding:NSUTF8StringEncoding error:&e];
             if (!s) { err = "cannot read Metal shader: " + sp; return false; }
             src += s.UTF8String;
             src += "\n";
@@ -209,13 +243,74 @@ struct MetalRuntime {
         return true;
     }
 
+    // Initialize per-shard MTLIO handles (call after GGUFFile is opened)
+    bool init_mtlio_shards(const std::vector<std::string> & shard_paths, bool verbose, std::string & err) {
+        if (!use_mtlio || shard_paths.empty()) return true;
+        if (!(@available(macOS 13.0, *))) { use_mtlio = false; return true; }
+        if (!dev) {
+            // Device must be initialized first; refuse to silently leave use_mtlio enabled.
+            use_mtlio = false;
+            return true;
+        }
+
+        io_shards.clear();
+        io_shards.resize(shard_paths.size());
+        bool all_ok = true;
+
+        for (size_t si = 0; si < shard_paths.size(); ++si) {
+            auto & shard = io_shards[si];
+            shard.path = shard_paths[si];
+
+            NSError * ioe = nil;
+            MTLIOCommandQueueDescriptor * iod = [MTLIOCommandQueueDescriptor new];
+            iod.type = MTLIOCommandQueueTypeConcurrent;
+            iod.priority = MTLIOPriorityHigh;
+            shard.io_queue = [dev newIOCommandQueueWithDescriptor:iod error:&ioe];
+            if (shard.io_queue) {
+                NSURL * url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:shard_paths[si].c_str()]];
+                shard.io_file = [dev newIOFileHandleWithURL:url error:&ioe];
+            }
+            if (!shard.io_queue || !shard.io_file) {
+                shard.io_queue = nil;
+                shard.io_file = nil;
+                all_ok = false;
+                if (verbose) {
+                    fprintf(stderr, "smol: MTLIO unavailable for shard %zu (%s), falling back to pread\n", si, shard_paths[si].c_str());
+                }
+            } else {
+                shard.ev_io = [dev newSharedEvent];
+                shard.ev_io.signaledValue = 0;
+                if (verbose) {
+                    fprintf(stderr, "smol: MTLIOCommandQueue active for shard %zu (concurrent, high priority, SharedEvent=%d)\n",
+                            si, use_mtlio_event ? 1 : 0);
+                }
+            }
+        }
+        if (!all_ok) {
+            // Never leave use_mtlio enabled with a partially initialized shard set:
+            // small expert batches would otherwise be skipped instead of falling back.
+            io_shards.clear();
+            use_mtlio = false;
+            if (verbose) fprintf(stderr, "smol: MTLIO disabled; using synchronous pread for all shards\n");
+        }
+        return true;
+    }
+
+    // Get MTLIO shard for a tensor (by shard index)
+    MTLIOShard * get_io_shard(int shard_idx) {
+        if (shard_idx >= 0 && shard_idx < static_cast<int>(io_shards.size())) {
+            return &io_shards[shard_idx];
+        }
+        return nullptr;
+    }
+
     id<MTLBuffer> buf(size_t bytes) {
         size_t sz = std::max<size_t>(bytes, 16);
         return [dev newBufferWithLength:sz options:MTLResourceStorageModeShared];
     }
 
     id<MTLBuffer> buf_vm(size_t bytes, bool pin) {
-        const size_t ps = (size_t) getpagesize();
+        const size_t ps = static_cast<size_t>(getpagesize());
         const size_t sz = (std::max<size_t>(bytes, ps) + ps - 1) & ~(ps - 1);
         void * p = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (p == MAP_FAILED) return nil;
@@ -250,9 +345,9 @@ struct MetalRuntime {
 
     static MVParams mv_params(ggml_type t, int64_t ne00) {
         switch (t) {
-            case GGML_TYPE_F32:     return {std::min(4, (int) (ne00 + 127) / 128), 2, 32 * 4 * 2, true,  (ne00 % 4 == 0) ? "_4" : ""};
-            case GGML_TYPE_F16:     return {std::min(4, (int) (ne00 + 127) / 128), 2, 32 * 4 * 2, true,  (ne00 % 4 == 0) ? "_4" : ""};
-            case GGML_TYPE_BF16:    return {std::min(4, (int) (ne00 + 127) / 128), 2, 32 * 4 * 2, true,  ""};
+            case GGML_TYPE_F32:     return {std::min(4, static_cast<int>((ne00 + 127) / 128)), 2, 32 * 4 * 2, true,  (ne00 % 4 == 0) ? "_4" : ""};
+            case GGML_TYPE_F16:     return {std::min(4, static_cast<int>((ne00 + 127) / 128)), 2, 32 * 4 * 2, true,  (ne00 % 4 == 0) ? "_4" : ""};
+            case GGML_TYPE_BF16:    return {std::min(4, static_cast<int>((ne00 + 127) / 128)), 2, 32 * 4 * 2, true,  ""};
             case GGML_TYPE_Q8_0:    return {4, 2, 32 * 4 * 2, true,  ""};
             case GGML_TYPE_Q4_0:    return {2, 4, 0,          false, ""};
             case GGML_TYPE_Q4_1:    return {2, 4, 0,          false, ""};
@@ -284,7 +379,7 @@ struct MetalRuntime {
         auto it = pso.find(key);
         if (it != pso.end()) return it->second;
         MTLFunctionConstantValues * cv = [MTLFunctionConstantValues new];
-        int16_t v_nsg = (int16_t) nsg, one = 1;
+        int16_t v_nsg = static_cast<int16_t>(nsg), one = 1;
         bool v_split = split;
         [cv setConstantValue:&v_nsg   type:MTLDataTypeShort atIndex:FC_MUL_MV + 0];
         [cv setConstantValue:&one     type:MTLDataTypeShort atIndex:FC_MUL_MV + 2];
@@ -309,7 +404,7 @@ struct MetalRuntime {
     id<MTLComputePipelineState> fast_mv_pso[GGML_TYPE_COUNT] = {};
 
     id<MTLComputePipelineState> pipe_mv(ggml_type t, int nsg, const char * suffix) {
-        if (suffix[0] == '\0' && (int) t < (int) GGML_TYPE_COUNT && !mv_params(t, 2048).row_grid) {
+        if (suffix[0] == '\0' && static_cast<int>(t) < static_cast<int>(GGML_TYPE_COUNT) && !mv_params(t, 2048).row_grid) {
             if (!fast_mv_pso[t]) {
                 const std::string fn = std::string("kernel_mul_mv_") + ggml_type_name(t) + "_f32";
                 fast_mv_pso[t] = pipe_mv_named(fn, nsg);
@@ -354,9 +449,9 @@ struct MetalRuntime {
                     int32_t ne12; uint64_t nb10, nb11, nb12, nb13;
                     int32_t ne0, ne1; int16_t r2, r3;
                 } a = {
-                    (int32_t) ne00, 1, row, row * (size_t) ne01, row * (size_t) ne01,
-                    1, 4, (uint64_t) ne00 * 4, (uint64_t) ne00 * T * 4, (uint64_t) ne00 * T * 4,
-                    (int32_t) ne01, T, 1, 1
+                    static_cast<int32_t>(ne00), 1, row, row * static_cast<size_t>(ne01), row * static_cast<size_t>(ne01),
+                    1, 4, static_cast<uint64_t>(ne00) * 4, static_cast<uint64_t>(ne00) * T * 4, static_cast<uint64_t>(ne00) * T * 4,
+                    static_cast<int32_t>(ne01), T, 1, 1
                 };
                 [enc setComputePipelineState:ps_mm];
                 [enc setBytes:&a length:sizeof(a) atIndex:0];
@@ -375,9 +470,9 @@ struct MetalRuntime {
             int32_t ne10, ne11, ne12; uint64_t nb10, nb11, nb12, nb13;
             int32_t ne0, ne1, nr0; int16_t r2, r3;
         } a = {
-            (int32_t) ne00, (int32_t) ne01, 1, ggml_type_size(t), row, row * (size_t) ne01, row * (size_t) ne01,
-            (int32_t) ne00, T, 1, 4, (uint64_t) ne00 * 4, (uint64_t) ne00 * T * 4, (uint64_t) ne00 * T * 4,
-            (int32_t) ne01, T, p.nr0, 1, 1
+            static_cast<int32_t>(ne00), static_cast<int32_t>(ne01), 1, ggml_type_size(t), row, row * static_cast<size_t>(ne01), row * static_cast<size_t>(ne01),
+            static_cast<int32_t>(ne00), T, 1, 4, static_cast<uint64_t>(ne00) * 4, static_cast<uint64_t>(ne00) * T * 4, static_cast<uint64_t>(ne00) * T * 4,
+            static_cast<int32_t>(ne01), T, p.nr0, 1, 1
         };
         [enc setComputePipelineState:pipe_mv(t, p.nsg, p.suffix)];
         [enc setBytes:&a length:sizeof(a) atIndex:0];

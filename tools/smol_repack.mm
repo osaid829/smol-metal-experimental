@@ -49,6 +49,10 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "smol-repack: %s\n", err.c_str());
         return 1;
     }
+    if (gguf.is_split()) {
+        fprintf(stderr, "smol-repack: split GGUF not supported (requires single-file GGUF for correct expert packing)\n");
+        return 1;
+    }
 
     const std::string arch = gguf.get_str("general.architecture", "qwen4exp");
     auto k = [&](const std::string & s) { return arch + "." + s; };
@@ -198,20 +202,22 @@ int main(int argc, char ** argv) {
         }
         const uint64_t stride = m.gu_bytes + m.up_bytes + m.dn_bytes;
         buf.resize((size_t) stride);
+        // Use shard 0 for single-file GGUF (backward compatible)
+        const int fd = gguf.num_shards() > 0 ? gguf.get_shard(0)->fd_nocache : -1;
         for (uint32_t r = 0; r < m.count; ++r) {
             const int ex = rank_to_expert[(size_t) il * n_expert + r];
             uint8_t * dst = buf.data();
-            if (pread(gguf.fd_nocache, dst, m.gu_bytes, (off_t) (s.gu_off + (uint64_t) ex * m.gu_bytes)) != (ssize_t) m.gu_bytes) {
+            if (fd < 0 || pread(fd, dst, m.gu_bytes, (off_t) (s.gu_off + (uint64_t) ex * m.gu_bytes)) != (ssize_t) m.gu_bytes) {
                 fprintf(stderr, "smol-repack: pread gate failed L%d E%d\n", il, ex); return 1;
             }
             dst += m.gu_bytes;
             if (s.split_gu) {
-                if (pread(gguf.fd_nocache, dst, m.up_bytes, (off_t) (s.up_off + (uint64_t) ex * m.up_bytes)) != (ssize_t) m.up_bytes) {
+                if (fd < 0 || pread(fd, dst, m.up_bytes, (off_t) (s.up_off + (uint64_t) ex * m.up_bytes)) != (ssize_t) m.up_bytes) {
                     fprintf(stderr, "smol-repack: pread up failed L%d E%d\n", il, ex); return 1;
                 }
                 dst += m.up_bytes;
             }
-            if (pread(gguf.fd_nocache, dst, m.dn_bytes, (off_t) (s.dn_off + (uint64_t) ex * m.dn_bytes)) != (ssize_t) m.dn_bytes) {
+            if (fd < 0 || pread(fd, dst, m.dn_bytes, (off_t) (s.dn_off + (uint64_t) ex * m.dn_bytes)) != (ssize_t) m.dn_bytes) {
                 fprintf(stderr, "smol-repack: pread down failed L%d E%d\n", il, ex); return 1;
             }
             if (fwrite(buf.data(), 1, (size_t) stride, fout) != (size_t) stride) {

@@ -30,6 +30,7 @@ struct Stats {
     uint64_t n_cb = 0, n_disp = 0;
     uint64_t pf_issued = 0, pf_inflight = 0, deferred = 0;
     uint64_t ple_reads = 0, ple_bytes = 0; // Engram / PLE SSD lookups (qwen4exp)
+    uint64_t io_errors = 0;                // failed expert/weight reads (never published to cache)
 };
 
 // Opaque, architecture-agnostic transient CPU state snapshot (Q8_0 KV + recurrent/DeltaNet + conv states).

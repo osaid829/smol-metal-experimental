@@ -1884,11 +1884,11 @@ inline void q4_mv_q8_0_batch_impl(
         const int iq = ib4 & 3;
         const int64_t xoff = (int64_t) ib4 * 8;
 
-        half4 y0[TT], y1[TT];
+        float4 y0[TT], y1[TT];
         for (int t = 0; t < TT; ++t) {
             device const float4 * y4 = (device const float4 *)(src1 + (int64_t) t * a.ne00 + xoff);
-            y0[t] = half4(y4[0]);
-            y1[t] = half4(y4[1]);
+            y0[t] = y4[0];
+            y1[t] = y4[1];
         }
         for (int r = 0; r < NR; ++r) {
             device const block_q8_0 * xb = xrow[r] + ib;
@@ -1896,8 +1896,9 @@ inline void q4_mv_q8_0_batch_impl(
             device const uint16_t * qp = (device const uint16_t *)(xb->qs + 8 * iq);
             const half4 w0 = half4(as_type<char4>((uint32_t) qp[0] | ((uint32_t) qp[1] << 16)));
             const half4 w1 = half4(as_type<char4>((uint32_t) qp[2] | ((uint32_t) qp[3] << 16)));
+            const float4 w0f = float4(w0), w1f = float4(w1);
             for (int t = 0; t < TT; ++t) {
-                s[r][t] += d * float(dot(y0[t], w0) + dot(y1[t], w1));
+                s[r][t] += d * (dot(y0[t], w0f) + dot(y1[t], w1f));
             }
         }
     }
@@ -1987,13 +1988,15 @@ inline void q4_mv_q4_K_batch_impl(
         const int ir  = ib16 & 1;
         const int64_t xoff = (int64_t) ib16 * 16;
 
-        half4 y0[TT], y1[TT], y2[TT], y3[TT];
+        float4 y0[TT], y1[TT], y2[TT], y3[TT];
         float sy[TT];
         for (int t = 0; t < TT; ++t) {
             device const float4 * y4 = (device const float4 *)(src1 + (int64_t) t * a.ne00 + xoff);
-            y0[t] = half4(y4[0]); y1[t] = half4(y4[1]); y2[t] = half4(y4[2]); y3[t] = half4(y4[3]);
-            const half4 ys = (y0[t] + y1[t]) + (y2[t] + y3[t]);
-            sy[t] = float(ys.x + ys.y + ys.z + ys.w);
+            y0[t] = y4[0]; y1[t] = y4[1]; y2[t] = y4[2]; y3[t] = y4[3];
+            sy[t] = y0[t].x + y0[t].y + y0[t].z + y0[t].w +
+                    y1[t].x + y1[t].y + y1[t].z + y1[t].w +
+                    y2[t].x + y2[t].y + y2[t].z + y2[t].w +
+                    y3[t].x + y3[t].y + y3[t].z + y3[t].w;
         }
         for (int r = 0; r < NR; ++r) {
             device const block_q4_K * xb = xrow[r] + ibl;
@@ -2016,8 +2019,9 @@ inline void q4_mv_q4_K_batch_impl(
             const half4 w1 = hi ? half4(b1 >> uchar4(4)) : half4(b1 & uchar4(0x0Fu));
             const half4 w2 = hi ? half4(b2 >> uchar4(4)) : half4(b2 & uchar4(0x0Fu));
             const half4 w3 = hi ? half4(b3 >> uchar4(4)) : half4(b3 & uchar4(0x0Fu));
+            const float4 w0f = float4(w0), w1f = float4(w1), w2f = float4(w2), w3f = float4(w3);
             for (int t = 0; t < TT; ++t) {
-                s[r][t] += d_sc * float((dot(y0[t], w0) + dot(y1[t], w1)) + (dot(y2[t], w2) + dot(y3[t], w3))) - d_mn * sy[t];
+                s[r][t] += d_sc * (dot(y0[t], w0f) + dot(y1[t], w1f) + dot(y2[t], w2f) + dot(y3[t], w3f)) - d_mn * sy[t];
             }
         }
     }
@@ -2078,13 +2082,13 @@ inline void q4_mv_iq4_xs_batch_impl(
         const int64_t xoff_lo = (int64_t) ibl * 256 + ib * 32 + il * 8;
         const int64_t xoff_hi = xoff_lo + 16;
 
-        half4 yl0[TT], yl1[TT], yh0[TT], yh1[TT];
+        float4 yl0[TT], yl1[TT], yh0[TT], yh1[TT];
         for (int t = 0; t < TT; ++t) {
             const int64_t tb = (int64_t) t * a.ne00;
             device const float4 * p_lo = (device const float4 *)(src1 + tb + xoff_lo);
             device const float4 * p_hi = (device const float4 *)(src1 + tb + xoff_hi);
-            yl0[t] = half4(p_lo[0]); yl1[t] = half4(p_lo[1]);
-            yh0[t] = half4(p_hi[0]); yh1[t] = half4(p_hi[1]);
+            yl0[t] = p_lo[0]; yl1[t] = p_lo[1];
+            yh0[t] = p_hi[0]; yh1[t] = p_hi[1];
         }
         for (int r = 0; r < NR; ++r) {
             device const block_iq4_xs & xb = xrow[r][ibl];
@@ -2097,8 +2101,9 @@ inline void q4_mv_iq4_xs_batch_impl(
             const half4 wh0 = half4(sh_lut[b0.x >> 4], sh_lut[b0.y >> 4], sh_lut[b0.z >> 4], sh_lut[b0.w >> 4]);
             const half4 wl1 = half4(sh_lut[b1.x & 15], sh_lut[b1.y & 15], sh_lut[b1.z & 15], sh_lut[b1.w & 15]);
             const half4 wh1 = half4(sh_lut[b1.x >> 4], sh_lut[b1.y >> 4], sh_lut[b1.z >> 4], sh_lut[b1.w >> 4]);
+            const float4 wl0f = float4(wl0), wh0f = float4(wh0), wl1f = float4(wl1), wh1f = float4(wh1);
             for (int t = 0; t < TT; ++t) {
-                s[r][t] += d * float((dot(yl0[t], wl0) + dot(yh0[t], wh0)) + (dot(yl1[t], wl1) + dot(yh1[t], wh1)));
+                s[r][t] += d * (dot(yl0[t], wl0f) + dot(yh0[t], wh0f) + dot(yl1[t], wl1f) + dot(yh1[t], wh1f));
             }
         }
     }

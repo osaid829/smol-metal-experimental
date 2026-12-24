@@ -220,22 +220,33 @@ struct DFlash2Drafter {
         res = rt.buf_vm(res_bytes, false);
         if (!res) { err = "DFlash2 failed to allocate weights buffer"; return false; }
         std::vector<IOPool::Job> rjobs;
-        for (const auto & it : items) {
-            if (!it.to_f32) {
-                rjobs.push_back({gguf.fd_nocache, it.src_off, it.src_bytes, (uint8_t *) res.contents + it.dst->buf_off, nullptr});
+        // DFlash2: for split checkpoints, disable since drafter weights may be in different shards
+        if (target_gguf.is_split()) {
+            if (verbose) {
+                fprintf(stderr, "smol: DFlash2 drafter disabled for split GGUF (weights may be in different shards)\n");
             }
-        }
-        if (!io.run_all(rjobs)) { err = "DFlash2 failed reading weights"; return false; }
-        for (const auto & it : items) {
-            if (it.to_f32) {
-                std::vector<uint8_t> raw(it.src_bytes);
-                if (pread(gguf.fd_cached, raw.data(), it.src_bytes, (off_t) it.src_off) != (ssize_t) it.src_bytes) {
-                    err = "DFlash2 failed reading norm tensor";
-                    return false;
+        } else {
+            const int fd_nocache = target_gguf.num_shards() > 0 ? target_gguf.get_shard(0)->fd_nocache : -1;
+            const int fd_cached = target_gguf.num_shards() > 0 ? target_gguf.get_shard(0)->fd_cached : -1;
+            for (const auto & it : items) {
+                if (!it.to_f32) {
+                    if (fd_nocache >= 0) {
+                        rjobs.push_back({fd_nocache, it.src_off, it.src_bytes, static_cast<uint8_t *>(res.contents) + it.dst->buf_off, nullptr});
+                    }
                 }
-                const auto to_f = ggml_get_type_traits(it.src_type)->to_float;
-                float * dst_f = (float *) ((uint8_t *) res.contents + it.dst->buf_off);
-                if (to_f) to_f(raw.data(), dst_f, it.n_elems);
+            }
+            if (!io.run_all(rjobs)) { err = "DFlash2 failed reading weights"; return false; }
+            for (const auto & it : items) {
+                if (it.to_f32) {
+                    std::vector<uint8_t> raw(it.src_bytes);
+                    if (fd_cached < 0 || pread(fd_cached, raw.data(), it.src_bytes, static_cast<off_t>(it.src_off)) != static_cast<ssize_t>(it.src_bytes)) {
+                        err = "DFlash2 failed reading norm tensor";
+                        return false;
+                    }
+                    const auto to_f = ggml_get_type_traits(it.src_type)->to_float;
+                    float * dst_f = (float *) ((uint8_t *) res.contents + it.dst->buf_off);
+                    if (to_f) to_f(raw.data(), dst_f, it.n_elems);
+                }
             }
         }
 

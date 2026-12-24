@@ -584,15 +584,16 @@ static TargetDist build_target_dist(
         const float * logits,
         int n_vocab,
         const SampleConfig & cfg,
-        const std::vector<int32_t> & recent_toks) {
+        const std::vector<int32_t> & recent_toks,
+        int special_start) {
     TargetDist d;
     std::unordered_map<int32_t, float> pen_adj;
     if (cfg.repeat_penalty > 1.0001f && !recent_toks.empty()) {
         const size_t start = recent_toks.size() > 64 ? recent_toks.size() - 64 : 0;
         for (size_t i = start; i < recent_toks.size(); ++i) {
             int32_t t = recent_toks[i];
-            // Never penalize special/control tokens (Inkling specials start at 199999)
-            if (t >= 0 && t < n_vocab && t < 199999 && pen_adj.find(t) == pen_adj.end()) {
+            // Never penalize special/control tokens (architecture-specific cutoff)
+            if (t >= 0 && t < n_vocab && t < special_start && pen_adj.find(t) == pen_adj.end()) {
                 float v = logits[t];
                 pen_adj[t] = (v > 0.0f) ? (v / cfg.repeat_penalty) : (v * cfg.repeat_penalty);
             }
@@ -1071,9 +1072,10 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                         prompt_text += "<|message_model|><|content_text|>";
                         prefilled_nothink = true;
                     } else if (prompt_text.find("<|im_start|>assistant\n") != std::string::npos &&
-                               prompt_text.find("</think>") == std::string::npos) {
-                        prompt_text += "<think>\n\n</think>\n\n";
-                        prefilled_nothink = true;
+                                                   prompt_text.find("</think>") == std::string::npos &&
+                                                   st.eng.arch_name() != "qwen4exp") {
+                                            prompt_text += "\u95ee\u9898\n\n\u56de\u7b54\n\n";
+                                            prefilled_nothink = true;
                     }
                 }
             }
@@ -1263,6 +1265,9 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
 
         const int nv  = st.eng.n_vocab();
         const int nvp = st.eng.n_vocab_pad();
+        // Inkling reserves token ids >= 199999 for specials; Qwen4's vocab is larger and valid.
+        const int special_start = (st.eng.arch_name() == "inkling2_loop")
+                                      ? std::min(nv, 199999) : nv;
         const int max_new = std::min(req.max_tokens, st.cfg.max_ctx - (int) prompt_tokens.size());
 
         std::string pending_utf8;
@@ -1568,8 +1573,8 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
 
         // Sample first token from prefill logits (for prefilled_nothink, restrict token 0 to non-specials
         // so the model cannot immediately emit <|end_message|> and jump back into thinking)
-        const int nv_first = prefilled_nothink ? std::min(nv, 199999) : nv;
-        TargetDist dist0 = build_target_dist(lg, nv_first, req.sample, hist);
+        const int nv_first = prefilled_nothink ? special_start : nv;
+        TargetDist dist0 = build_target_dist(lg, nv_first, req.sample, hist, special_start);
         int32_t cur = sample_from_dist(dist0, rng);
         bool keep_going = accept_generated_token(cur);
         if (keep_going) {
@@ -1635,7 +1640,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                 for (int32_t t = 0; t < nv; ++t) {
                     if (llama_vocab_is_eog(st.vocab, (llama_token) t)) masked_lg[t] = -1e30f;
                 }
-                TargetDist dist_ans = build_target_dist(masked_lg.data(), nv, req.sample, hist);
+                TargetDist dist_ans = build_target_dist(masked_lg.data(), nv, req.sample, hist, special_start);
                 int32_t first_ans = sample_from_dist(dist_ans, rng);
                 keep_going = accept_generated_token(first_ans);
                 if (keep_going) {
@@ -1652,7 +1657,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
             }
             forced_text_mode = true;
 
-            TargetDist dist_ans = build_target_dist(lg2, std::min(nv, 199999), req.sample, hist);
+            TargetDist dist_ans = build_target_dist(lg2, special_start, req.sample, hist, special_start);
             int32_t first_ans = sample_from_dist(dist_ans, rng);
             keep_going = accept_generated_token(first_ans);
             if (keep_going) {
@@ -1775,7 +1780,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                 // Fast single-token eval(1) decode
                 const float * row = st.eng.step(cur, true);
                 st.cached_tokens.push_back(cur);
-                TargetDist dist = build_target_dist(row, nv, req.sample, hist);
+                TargetDist dist = build_target_dist(row, nv, req.sample, hist, special_start);
                 int32_t next_tok = sample_from_dist(dist, rng);
                 keep_going = accept_generated_token(next_tok);
                 if (keep_going) {
@@ -1797,7 +1802,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                 bool stop_now = false;
 
                 for (int t = 0; t < d; ++t) {
-                    TargetDist dist = build_target_dist(lgs + (size_t) t * nvp, nv, req.sample, hist);
+                    TargetDist dist = build_target_dist(lgs + (size_t) t * nvp, nv, req.sample, hist, special_start);
                     auto [ok, tok] = verify_draft_token(dist, draft[t], rng);
                     if (ok) {
                         if (!accept_generated_token(draft[t])) {
@@ -1812,7 +1817,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                     }
                 }
                 if (!stop_now && acc == d) {
-                    TargetDist dist = build_target_dist(lgs + (size_t) d * nvp, nv, req.sample, hist);
+                    TargetDist dist = build_target_dist(lgs + (size_t) d * nvp, nv, req.sample, hist, special_start);
                     bonus_tok = sample_from_dist(dist, rng);
                 }
 

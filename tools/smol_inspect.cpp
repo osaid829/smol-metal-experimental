@@ -16,6 +16,10 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "error: %s\n", err.c_str());
         return 1;
     }
+    if (gf.is_split()) {
+        fprintf(stderr, "smol-inspect: split GGUF not supported (use single-file GGUF for budget inspection)\n");
+        return 1;
+    }
 
     const std::string arch = gf.get_str("general.architecture", "unknown");
     const std::string name = gf.get_str("general.name", "unnamed");

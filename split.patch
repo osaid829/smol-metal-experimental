@@ -1,0 +1,1973 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 149fada..7247306 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -93,3 +93,16 @@ add_executable(smol-repack tools/smol_repack.mm)
+ target_include_directories(smol-repack PRIVATE include src ${LLAMA_INC})
+ target_link_libraries(smol-repack PRIVATE smol_metal)
+ target_compile_options(smol-repack PRIVATE -fobjc-arc -Wall -Wno-unused-function)
++
++include(CTest)
++if(BUILD_TESTING)
++  add_executable(gguf-reader-test tests/gguf_reader_test.cpp)
++  target_include_directories(gguf-reader-test PRIVATE src ${LLAMA_INC})
++  target_link_directories(gguf-reader-test PRIVATE ${LLAMA_LIB})
++  target_link_libraries(gguf-reader-test PRIVATE ggml-base)
++  add_test(NAME gguf-reader COMMAND gguf-reader-test)
++  add_executable(qwen4-repeat-test tests/qwen4_repeat_test.mm)
++  target_include_directories(qwen4-repeat-test PRIVATE include ${LLAMA_INC})
++  target_link_libraries(qwen4-repeat-test PRIVATE smol_metal llama llama-common ggml ggml-base)
++  target_compile_options(qwen4-repeat-test PRIVATE -fobjc-arc)
++endif()
+diff --git a/src/archs/qwen4exp/qwen4_dflash2.h b/src/archs/qwen4exp/qwen4_dflash2.h
+index 11e959b..92529fa 100644
+--- a/src/archs/qwen4exp/qwen4_dflash2.h
++++ b/src/archs/qwen4exp/qwen4_dflash2.h
+@@ -220,22 +220,33 @@ struct DFlash2Drafter {
+         res = rt.buf_vm(res_bytes, false);
+         if (!res) { err = "DFlash2 failed to allocate weights buffer"; return false; }
+         std::vector<IOPool::Job> rjobs;
+-        for (const auto & it : items) {
+-            if (!it.to_f32) {
+-                rjobs.push_back({gguf.fd_nocache, it.src_off, it.src_bytes, (uint8_t *) res.contents + it.dst->buf_off, nullptr});
++        // DFlash2: for split checkpoints, disable since drafter weights may be in different shards
++        if (target_gguf.is_split()) {
++            if (verbose) {
++                fprintf(stderr, "smol: DFlash2 drafter disabled for split GGUF (weights may be in different shards)\n");
+             }
+-        }
+-        if (!io.run_all(rjobs)) { err = "DFlash2 failed reading weights"; return false; }
+-        for (const auto & it : items) {
+-            if (it.to_f32) {
+-                std::vector<uint8_t> raw(it.src_bytes);
+-                if (pread(gguf.fd_cached, raw.data(), it.src_bytes, (off_t) it.src_off) != (ssize_t) it.src_bytes) {
+-                    err = "DFlash2 failed reading norm tensor";
+-                    return false;
++        } else {
++            const int fd_nocache = target_gguf.num_shards() > 0 ? target_gguf.get_shard(0)->fd_nocache : -1;
++            const int fd_cached = target_gguf.num_shards() > 0 ? target_gguf.get_shard(0)->fd_cached : -1;
++            for (const auto & it : items) {
++                if (!it.to_f32) {
++                    if (fd_nocache >= 0) {
++                        rjobs.push_back({fd_nocache, it.src_off, it.src_bytes, static_cast<uint8_t *>(res.contents) + it.dst->buf_off, nullptr});
++                    }
++                }
++            }
++            if (!io.run_all(rjobs)) { err = "DFlash2 failed reading weights"; return false; }
++            for (const auto & it : items) {
++                if (it.to_f32) {
++                    std::vector<uint8_t> raw(it.src_bytes);
++                    if (fd_cached < 0 || pread(fd_cached, raw.data(), it.src_bytes, static_cast<off_t>(it.src_off)) != static_cast<ssize_t>(it.src_bytes)) {
++                        err = "DFlash2 failed reading norm tensor";
++                        return false;
++                    }
++                    const auto to_f = ggml_get_type_traits(it.src_type)->to_float;
++                    float * dst_f = (float *) ((uint8_t *) res.contents + it.dst->buf_off);
++                    if (to_f) to_f(raw.data(), dst_f, it.n_elems);
+                 }
+-                const auto to_f = ggml_get_type_traits(it.src_type)->to_float;
+-                float * dst_f = (float *) ((uint8_t *) res.contents + it.dst->buf_off);
+-                if (to_f) to_f(raw.data(), dst_f, it.n_elems);
+             }
+         }
+ 
+diff --git a/src/archs/qwen4exp/qwen4exp_backend.mm b/src/archs/qwen4exp/qwen4exp_backend.mm
+index 678444c..42205ad 100644
+--- a/src/archs/qwen4exp/qwen4exp_backend.mm
++++ b/src/archs/qwen4exp/qwen4exp_backend.mm
+@@ -21,6 +21,7 @@
+ #include <condition_variable>
+ #include <cstdio>
+ #include <cstring>
++#include <filesystem>
+ #include <mutex>
+ #include <numeric>
+ #include <string>
+@@ -270,10 +271,10 @@ public:
+     std::vector<int32_t> ple_job_rows;
+     uint64_t           ple_job_sig = 0;
+ 
+-    // Small direct-mapped RAM cache for hot token_embd rows (4096 rows x 2048 FP16 = 16 MiB)
++    // Small direct-mapped RAM cache for hot token_embd rows (4096 rows x 2048 FP32 = 32 MiB)
+     static constexpr int EMB_CACHE_SZ = 4096;
+     std::vector<int32_t> emb_cache_id;
+-    std::vector<ggml_fp16_t> emb_cache_val;
++    std::vector<float> emb_cache_val;
+ 
+     void start_ple_worker() {
+         if (ple_thread.joinable()) return;
+@@ -329,8 +330,8 @@ public:
+                 }
+                 // Sort by file offset for sequential NVMe prefetch throughput
+                 std::sort(batch.begin(), batch.end(), [&](const auto & a, const auto & b) {
+-                    const uint64_t oa = ecache.layers[a.first].gu_off + (uint64_t) a.second * ecache.layers[a.first].gu_bytes;
+-                    const uint64_t ob = ecache.layers[b.first].gu_off + (uint64_t) b.second * ecache.layers[b.first].gu_bytes;
++                    uint64_t oa = ecache.layers[a.first].gu_off + static_cast<uint64_t>(a.second) * ecache.layers[a.first].gu_bytes;
++                    uint64_t ob = ecache.layers[b.first].gu_off + static_cast<uint64_t>(b.second) * ecache.layers[b.first].gu_bytes;
+                     return oa < ob;
+                 });
+                 for (const auto & [il, ex] : batch) {
+@@ -345,15 +346,21 @@ public:
+                     bool ok = ecache.read_expert_from_pack(il, ex, se.gu.data(),
+                                                            gr.split_gu ? se.up.data() : nullptr, se.dn.data());
+                     if (!ok) {
+-                        ok = pread(gguf.fd_nocache, se.gu.data(), gr.gu_bytes,
+-                                   (off_t) (d.gu_off + (uint64_t) ex * d.gu_bytes)) == (ssize_t) gr.gu_bytes;
+-                        if (ok && gr.split_gu) {
+-                            ok = pread(gguf.fd_nocache, se.up.data(), gr.up_bytes,
+-                                       (off_t) (d.up_off + (uint64_t) ex * d.up_bytes)) == (ssize_t) gr.up_bytes;
++                        // Use shard-aware read for split GGUF
++                        const auto * ti_gu = gguf.find("blk." + std::to_string(il) + ".ffn_gate_up_exps.weight");
++                        const auto * ti_g  = gguf.find("blk." + std::to_string(il) + ".ffn_gate_exps.weight");
++                        const auto * ti_u  = gguf.find("blk." + std::to_string(il) + ".ffn_up_exps.weight");
++                        const auto * ti_dn = gguf.find("blk." + std::to_string(il) + ".ffn_down_exps.weight");
++                        if (ti_gu) {
++                            ok = gguf.read_tensor_raw(*ti_gu, static_cast<uint64_t>(ex) * d.gu_bytes, se.gu.data(), d.gu_bytes) == d.gu_bytes;
++                        } else if (ti_g && ti_u) {
++                            ok = gguf.read_tensor_raw(*ti_g, static_cast<uint64_t>(ex) * d.gu_bytes, se.gu.data(), d.gu_bytes) == d.gu_bytes;
++                            if (ok) {
++                                ok = gguf.read_tensor_raw(*ti_u, static_cast<uint64_t>(ex) * d.up_bytes, se.up.data(), d.up_bytes) == d.up_bytes;
++                            }
+                         }
+-                        if (ok) {
+-                            ok = pread(gguf.fd_nocache, se.dn.data(), gr.dn_bytes,
+-                                       (off_t) (d.dn_off + (uint64_t) ex * d.dn_bytes)) == (ssize_t) gr.dn_bytes;
++                        if (ok && ti_dn) {
++                            ok = gguf.read_tensor_raw(*ti_dn, static_cast<uint64_t>(ex) * d.dn_bytes, se.dn.data(), d.dn_bytes) == d.dn_bytes;
+                         }
+                     }
+                     if (ok) {
+@@ -390,7 +397,23 @@ public:
+         UB = std::max(1, opt.ubatch);
+         io.start(opt.io_threads);
+ 
+-        if (!gguf.open(opt.model, err)) return false;
++        // Discover split GGUF shards (backward compatible with single file)
++        std::vector<std::string> shard_paths = GGUFFile::discover_shards(opt.model);
++        if (shard_paths.empty()) {
++            err = "no GGUF shards found at: " + opt.model;
++            return false;
++        }
++        if (opt.verbose) {
++            fprintf(stderr, "smol: discovered %zu GGUF shard(s)\n", shard_paths.size());
++            for (size_t i = 0; i < shard_paths.size(); ++i) {
++                fprintf(stderr, "  shard %zu: %s\n", i, shard_paths[i].c_str());
++            }
++        }
++
++        if (!gguf.open_shards(shard_paths, err)) return false;
++
++        // Initialize per-shard MTLIO handles
++        if (!rt.init_mtlio_shards(shard_paths, opt.verbose, err)) return false;
+ 
+         // 1. Parse Qwen4 hyperparameters from GGUF metadata
+         const std::string arch = gguf.get_str("general.architecture", "qwen4exp");
+@@ -469,7 +492,8 @@ public:
+         }
+         if (const auto * ps = gguf.find("per_layer_token_embd.scale")) {
+             float sc = 1.0f;
+-            if (pread(gguf.fd_cached, &sc, sizeof(float), (off_t) ps->file_off) == sizeof(float)) ple_scale = sc;
++            // Use shard-aware read
++            if (gguf.read_tensor_raw(*ps, 0, &sc, sizeof(float)) == sizeof(float)) ple_scale = sc;
+         }
+ 
+         // Collect resident tensors into a single page-aligned Metal buffer
+@@ -663,17 +687,21 @@ public:
+                 ed.dn_type  = t_dn->type;
+                 ed.dn_bytes = t_dn->nbytes / (size_t) hp.n_expert;
+                 ed.dn_off   = t_dn->file_off;
++                ed.dn_shard = t_dn->shard_idx;
+                 if (t_gu) {
+                     ed.gu_type  = t_gu->type;
+                     ed.gu_bytes = t_gu->nbytes / (size_t) hp.n_expert;
+                     ed.gu_off   = t_gu->file_off;
++                    ed.gu_shard = t_gu->shard_idx;
+                 } else {
+                     ed.gu_type  = t_g->type;
+                     ed.up_type  = t_u->type;
+                     ed.gu_bytes = t_g->nbytes / (size_t) hp.n_expert;
+                     ed.gu_off   = t_g->file_off;
++                    ed.gu_shard = t_g->shard_idx;
+                     ed.up_bytes = t_u->nbytes / (size_t) hp.n_expert;
+                     ed.up_off   = t_u->file_off;
++                    ed.up_shard = t_u->shard_idx;
+                 }
+             }
+         }
+@@ -685,14 +713,22 @@ public:
+         rjobs.reserve(res_list.size());
+         for (const auto & item : res_list) {
+             if (item.conv_mode == 0) {
+-                rjobs.push_back({gguf.fd_nocache, item.src_off, item.src_bytes, (uint8_t *) res.contents + item.dst->buf_off, nullptr});
++                // Resident tensors: use their actual owning shard
++                const int fd = (item.dst->shard_idx >= 0 && item.dst->shard_idx < gguf.num_shards())
++                    ? gguf.get_shard(item.dst->shard_idx)->fd_nocache : -1;
++                if (fd >= 0) {
++                    rjobs.push_back({fd, item.src_off, item.src_bytes, static_cast<uint8_t *>(res.contents) + item.dst->buf_off, nullptr});
++                }
+             }
+         }
+         if (!io.run_all(rjobs)) { err = "failed reading resident weights from GGUF"; return false; }
+         for (const auto & item : res_list) {
+             if (item.conv_mode != 0) {
+                 std::vector<uint8_t> raw(item.src_bytes);
+-                if (pread(gguf.fd_cached, raw.data(), item.src_bytes, (off_t) item.src_off) != (ssize_t) item.src_bytes) {
++                // Resident tensors: use their actual owning shard
++                const int fd = (item.dst->shard_idx >= 0 && item.dst->shard_idx < gguf.num_shards())
++                    ? gguf.get_shard(item.dst->shard_idx)->fd_cached : -1;
++                if (fd < 0 || pread(fd, raw.data(), item.src_bytes, static_cast<off_t>(item.src_off)) != static_cast<ssize_t>(item.src_bytes)) {
+                     err = "failed reading converted tensor: " + item.dst->name;
+                     return false;
+                 }
+@@ -753,6 +789,22 @@ public:
+ 
+         // 4. Initialize generalized RAM+SSD ExpertCache (+ auto-detected .q4pack sequential pre-warm or calib pre-warm!)
+         if (!ecache.init(rt, hp.n_layer, hp.n_expert, exp_descs, opt.cache_mib, opt.verbose, err)) return false;
++
++        // Configure split-GGUF shard file descriptors and MTLIO handles for ExpertCache
++        std::vector<int> shard_fd_nocache, shard_fd_cached;
++        std::vector<MTLIOShard *> io_shards;
++        for (int si = 0; si < gguf.num_shards(); ++si) {
++            const auto * shard = gguf.get_shard(si);
++            if (shard) {
++                shard_fd_nocache.push_back(shard->fd_nocache);
++                shard_fd_cached.push_back(shard->fd_cached);
++            }
++            if (si < static_cast<int>(rt.io_shards.size())) {
++                io_shards.push_back(&rt.io_shards[si]);
++            }
++        }
++        ecache.set_shard_fds(shard_fd_nocache, shard_fd_cached);
++        ecache.set_io_shards(io_shards);
+         bool cache_prewarmed = false;
+         const char * pack_env = getenv("SMOL_EXPERT_PACK");
+         if (pack_env) {
+@@ -804,7 +856,7 @@ public:
+                             for (int i = 0; i < take; ++i) warm_pairs.push_back(cands[i].second);
+                         }
+                         Stats dummy_st;
+-                        ecache.fetch_multi(rt, io, gguf.fd_nocache, warm_pairs, dummy_st);
++                        ecache.fetch_multi(rt, io, warm_pairs, dummy_st);
+                         // Give warmed entries gentle initial LFU score so active prompt experts easily beat cold pre-warmed ones
+                         for (auto & gr : ecache.groups) {
+                             for (float & sc : gr.lfu_score) if (sc > 0.0f) sc = 0.25f;
+@@ -1224,10 +1276,10 @@ public:
+             const int32_t tid = tokens[0];
+             const int slot = (int) ((uint32_t) tid & (EMB_CACHE_SZ - 1));
+             if (emb_cache_id[slot] == tid) {
+-                ggml_fp16_to_fp32_row(emb_cache_val.data() + (size_t) slot * hp.n_embd, emb_tmp.data(), hp.n_embd);
++                memcpy(emb_tmp.data(), emb_cache_val.data() + (size_t) slot * hp.n_embd, (size_t) hp.n_embd * sizeof(float));
+             } else {
+                 gguf.read_rows_f32(tok_embd, tokens, 1, emb_tmp.data(), 1.0f, &st.bytes_read);
+-                ggml_fp32_to_fp16_row(emb_tmp.data(), emb_cache_val.data() + (size_t) slot * hp.n_embd, hp.n_embd);
++                memcpy(emb_cache_val.data() + (size_t) slot * hp.n_embd, emb_tmp.data(), (size_t) hp.n_embd * sizeof(float));
+                 emb_cache_id[slot] = tid;
+             }
+         } else {
+@@ -2192,7 +2244,7 @@ public:
+                 const double t_i0 = prof ? now_s() : 0.0;
+                 if (n_need > 0) {
+                     int32_t fetched_sl[16];
+-                    ecache.fetch(rt, io, gguf.fd_nocache, il, need_ex, n_need, fetched_sl, st, &io_ev, &io_cb);
++                    ecache.fetch(rt, io, il, need_ex, n_need, fetched_sl, st, &io_ev, &io_cb);
+                     for (int j = 0; j < n_need; ++j) sel_sl[need_k[j]] = fetched_sl[j];
+                     pf_need += n_need;
+                 }
+@@ -2204,7 +2256,14 @@ public:
+                 for (int k = 0; k < hp.n_expert_used; ++k) sel_wt[k] = (sel_sl[k] >= 0) ? (p[k] * inv) : 0.0f;
+ 
+                 id<MTLCommandBuffer> cb2 = [rt.queue commandBuffer];
+-                if (io_ev > 0 && rt.ev_io) [cb2 encodeWaitForEvent:rt.ev_io value:io_ev];
++                if (io_ev > 0) {
++                    // Wait on all shards that have MTLIO events (cross-shard support)
++                    for (auto & shard_io : rt.io_shards) {
++                        if (shard_io.ev_io) {
++                            [cb2 encodeWaitForEvent:shard_io.ev_io value:io_ev];
++                        }
++                    }
++                }
+                 id<MTLComputeCommandEncoder> enc2 = new_enc(cb2);
+                 const auto & gr = ecache.groups[ecache.layers[il].group];
+                 proj_ind(enc2, gr.gu_type, hp.n_embd, hp.n_ff_exp, gr.gu_bank, gr.gu_bytes, b_cur, 0, b_gu);
+@@ -2448,7 +2507,6 @@ public:
+                 std::vector<int32_t> slots(uniq.size(), -1);
+                 uint64_t io_ev = 0;
+                 id<MTLIOCommandBuffer> io_cb = nil;
+-                const int pf_fd = (pf_io_mode == 2) ? gguf.fd_cached : gguf.fd_nocache;
+                 int n_miss_u = 0;
+                 {
+                     const int32_t * smp_chk = ecache.slot_map_ptr() + (size_t) il * hp.n_expert;
+@@ -2478,8 +2536,8 @@ public:
+                         for (size_t k = 0; k < w1_idx.size(); ++k) { w1_ex[k] = uniq[w1_idx[k]]; in_w1[w1_idx[k]] = 1; }
+                         const uint64_t m_b = st.misses;
+                         const double t_i0 = prof ? now_s() : 0.0;
+-                        ecache.fetch(rt, io, pf_fd, il, w1_ex.data(), (int) w1_ex.size(), w1_sl.data(), st);
+-                        if (prof) { pf_io += now_s() - t_i0; pf_misses += (int) (st.misses - m_b); }
++                        ecache.fetch(rt, io, il, w1_ex.data(), static_cast<int>(w1_ex.size()), w1_sl.data(), st);
++                        if (prof) { pf_io += now_s() - t_i0; pf_misses += static_cast<int>(st.misses - m_b); }
+                         for (size_t k = 0; k < w1_idx.size(); ++k) slots[w1_idx[k]] = w1_sl[k];
+ 
+                         // Launch Wave 1 + shared expert on GPU ASYNC while CPU/IOPool reads Wave 2!
+@@ -2532,16 +2590,16 @@ public:
+                         for (size_t k = 0; k < w2_idx.size(); ++k) w2_ex[k] = uniq[w2_idx[k]];
+                         const uint64_t m_b = st.misses;
+                         const double t_i0 = prof ? now_s() : 0.0;
+-                        ecache.fetch(rt, io, pf_fd, il, w2_ex.data(), (int) w2_ex.size(), w2_sl.data(), st);
+-                        if (prof) { pf_io += now_s() - t_i0; pf_misses += (int) (st.misses - m_b); }
++                        ecache.fetch(rt, io, il, w2_ex.data(), static_cast<int>(w2_ex.size()), w2_sl.data(), st);
++                        if (prof) { pf_io += now_s() - t_i0; pf_misses += static_cast<int>(st.misses - m_b); }
+                         for (size_t k = 0; k < w2_idx.size(); ++k) slots[w2_idx[k]] = w2_sl[k];
+                     }
+                     if (cb_w1) [cb_w1 waitUntilCompleted];
+                 } else {
+                     const uint64_t m_before = st.misses;
+                     const double t_i0 = prof ? now_s() : 0.0;
+-                    ecache.fetch(rt, io, pf_fd, il, uniq.data(), (int) uniq.size(), slots.data(), st, &io_ev, &io_cb);
+-                    if (prof) { pf_io += now_s() - t_i0; pf_misses += (int) (st.misses - m_before); }
++                    ecache.fetch(rt, io, il, uniq.data(), static_cast<int>(uniq.size()), slots.data(), st, &io_ev, &io_cb);
++                    if (prof) { pf_io += now_s() - t_i0; pf_misses += static_cast<int>(st.misses - m_before); }
+                 }
+ 
+                 // Dynamic Apple AMX (Accelerate cblas_sgemm) parallel prefill MoE offload (T >= 16)
+@@ -2570,7 +2628,14 @@ public:
+                 const bool use_amx = !amx_list.empty();
+ 
+                 id<MTLCommandBuffer> cb2 = [rt.queue commandBuffer];
+-                if (io_ev > 0 && rt.ev_io) [cb2 encodeWaitForEvent:rt.ev_io value:io_ev];
++                if (io_ev > 0) {
++                    // Wait on all shards that have MTLIO events (cross-shard support)
++                    for (auto & shard_io : rt.io_shards) {
++                        if (shard_io.ev_io) {
++                            [cb2 encodeWaitForEvent:shard_io.ev_io value:io_ev];
++                        }
++                    }
++                }
+                 id<MTLComputeCommandEncoder> enc2 = new_enc(cb2);
+                 for (size_t i = 0; i < uniq.size(); ++i) {
+                     if (in_w1[i] || is_amx[i]) continue;
+@@ -2663,8 +2728,19 @@ public:
+                     st.n_cb++;
+ 
+                     const double t_a0 = prof ? now_s() : 0.0;
+-                    if (io_ev > 0 && rt.ev_io) {
+-                        while (rt.ev_io.signaledValue < io_ev) std::this_thread::yield();
++                    if (io_ev > 0) {
++                        // Wait on all shards that have MTLIO events (cross-shard support)
++                        bool done = false;
++                        while (!done) {
++                            done = true;
++                            for (auto & shard_io : rt.io_shards) {
++                                if (shard_io.ev_io && shard_io.ev_io.signaledValue < io_ev) {
++                                    done = false;
++                                    break;
++                                }
++                            }
++                            if (!done) std::this_thread::yield();
++                        }
+                     }
+                     const double t_a1 = prof ? now_s() : 0.0;
+                     if (prof) pf_io += t_a1 - t_a0;
+@@ -2853,7 +2929,7 @@ public:
+                     }
+                 }
+                 const double t_i0 = prof ? now_s() : 0.0;
+-                ecache.fetch_multi(rt, io, gguf.fd_nocache, dom_batch, st);
++                ecache.fetch_multi(rt, io, dom_batch, st);
+                 if (prof) pf_io += now_s() - t_i0;
+                 pf_need += (int) dom_batch.size();
+                 pf_retries++;
+@@ -2972,10 +3048,10 @@ public:
+         if (opt_async_ple && !emb_cache_id.empty()) {
+             const int slot = (int) ((uint32_t) anchor_tok & (EMB_CACHE_SZ - 1));
+             if (emb_cache_id[slot] == anchor_tok) {
+-                ggml_fp16_to_fp32_row(emb_cache_val.data() + (size_t) slot * hp.n_embd, aemb.data(), hp.n_embd);
++                memcpy(aemb.data(), emb_cache_val.data() + (size_t) slot * hp.n_embd, (size_t) hp.n_embd * sizeof(float));
+             } else {
+                 gguf.read_rows_f32(tok_embd, &anchor_tok, 1, aemb.data(), 1.0f, &st.bytes_read);
+-                ggml_fp32_to_fp16_row(aemb.data(), emb_cache_val.data() + (size_t) slot * hp.n_embd, hp.n_embd);
++                memcpy(emb_cache_val.data() + (size_t) slot * hp.n_embd, aemb.data(), (size_t) hp.n_embd * sizeof(float));
+                 emb_cache_id[slot] = anchor_tok;
+             }
+         } else {
+@@ -3057,8 +3133,7 @@ public:
+                 const int32_t tid = tokens[t];
+                 const int slot = (int) ((uint32_t) tid & (EMB_CACHE_SZ - 1));
+                 if (emb_cache_id[slot] == tid) {
+-                    ggml_fp16_to_fp32_row(emb_cache_val.data() + (size_t) slot * hp.n_embd,
+-                                          emb_tmp.data() + (size_t) t * hp.n_embd, hp.n_embd);
++                    memcpy(emb_tmp.data() + (size_t) t * hp.n_embd, emb_cache_val.data() + (size_t) slot * hp.n_embd, (size_t) hp.n_embd * sizeof(float));
+                 } else {
+                     miss_toks.push_back(tid);
+                     miss_pos.push_back(t);
+@@ -3073,7 +3148,7 @@ public:
+                     const int32_t tid = miss_toks[i];
+                     const int slot = (int) ((uint32_t) tid & (EMB_CACHE_SZ - 1));
+                     memcpy(emb_tmp.data() + (size_t) t * hp.n_embd, mbuf.data() + i * hp.n_embd, (size_t) hp.n_embd * 4);
+-                    ggml_fp32_to_fp16_row(mbuf.data() + i * hp.n_embd, emb_cache_val.data() + (size_t) slot * hp.n_embd, hp.n_embd);
++                    memcpy(emb_cache_val.data() + (size_t) slot * hp.n_embd, mbuf.data() + i * hp.n_embd, (size_t) hp.n_embd * sizeof(float));
+                     emb_cache_id[slot] = tid;
+                 }
+             }
+diff --git a/src/core/expert_cache.h b/src/core/expert_cache.h
+index 3ea19f0..f3b2c6d 100644
+--- a/src/core/expert_cache.h
++++ b/src/core/expert_cache.h
+@@ -27,6 +27,10 @@ struct ExpertLayerDesc {
+     ggml_type gu_type = GGML_TYPE_Q4_K;
+     ggml_type up_type = GGML_TYPE_Q4_K;
+     ggml_type dn_type = GGML_TYPE_Q4_K;
++    // Shard indices for split GGUF support
++    int       gu_shard = 0;
++    int       up_shard = 0;
++    int       dn_shard = 0;
+ };
+ 
+ struct ExpertGroup {
+@@ -66,12 +70,32 @@ public:
+     std::vector<int32_t>         pack_r2e;  // [n_layers * n_experts] -> expert id
+     std::vector<float>           pack_mass; // [n_layers * n_experts]
+ 
++    // Per-shard file descriptors for split GGUF (parallel shard reads)
++    std::vector<int>             shard_fd_nocache;
++    std::vector<int>             shard_fd_cached;
++    int                          num_shards = 1;
++
++    // MTLIO per shard (set via set_io_shards)
++    std::vector<MTLIOShard *> io_shards;
++
+     ~ExpertCache() {
+         if (pack_fd >= 0) { close(pack_fd); pack_fd = -1; }
+     }
+ 
+     int32_t * slot_map_ptr() const { return slot_map ? (int32_t *) slot_map.contents : nullptr; }
+ 
++    // Configure shard file descriptors for split GGUF
++    void set_shard_fds(const std::vector<int> & fd_nocache, const std::vector<int> & fd_cached) {
++        shard_fd_nocache = fd_nocache;
++        shard_fd_cached = fd_cached;
++        num_shards = static_cast<int>(fd_nocache.size());
++    }
++
++    // Configure MTLIO shards for async I/O
++    void set_io_shards(const std::vector<MTLIOShard *> & shards) {
++        io_shards = shards;
++    }
++
+     bool attach_pack(const std::string & path, bool verbose) {
+         int fd = open(path.c_str(), O_RDONLY);
+         if (fd < 0) return false;
+@@ -79,20 +103,20 @@ public:
+         fcntl(fd, F_NOCACHE, 1);
+ #endif
+         Q4PackHeader hdr{};
+-        if (pread(fd, &hdr, sizeof(hdr), 0) != (ssize_t) sizeof(hdr) ||
++        if (pread(fd, &hdr, sizeof(hdr), 0) != static_cast<ssize_t>(sizeof(hdr)) ||
+             memcmp(hdr.magic, Q4PACK_MAGIC, 4) != 0 || hdr.version != Q4PACK_VERSION ||
+-            (int) hdr.n_layers != n_layers || (int) hdr.n_experts != n_experts) {
++            static_cast<int>(hdr.n_layers) != n_layers || static_cast<int>(hdr.n_experts) != n_experts) {
+             close(fd);
+             return false;
+         }
+         std::vector<Q4PackLayerMeta> meta(n_layers);
+-        std::vector<int32_t> rank((size_t) n_layers * n_experts);
+-        std::vector<int32_t> r2e((size_t) n_layers * n_experts);
+-        std::vector<float>   mass((size_t) n_layers * n_experts);
+-        off_t off = (off_t) sizeof(hdr);
++        std::vector<int32_t> rank(static_cast<size_t>(n_layers) * n_experts);
++        std::vector<int32_t> r2e(static_cast<size_t>(n_layers) * n_experts);
++        std::vector<float>   mass(static_cast<size_t>(n_layers) * n_experts);
++        off_t off = static_cast<off_t>(sizeof(hdr));
+         auto rd = [&](void * dst, size_t n) -> bool {
+-            if (pread(fd, dst, n, off) != (ssize_t) n) return false;
+-            off += (off_t) n;
++            if (pread(fd, dst, n, off) != static_cast<ssize_t>(n)) return false;
++            off += static_cast<off_t>(n);
+             return true;
+         };
+         if (!rd(meta.data(), meta.size() * sizeof(Q4PackLayerMeta)) ||
+@@ -107,12 +131,21 @@ public:
+             if (meta[il].count == 0) continue;
+             const auto & d = layers[il];
+             if (meta[il].gu_bytes != d.gu_bytes || meta[il].up_bytes != d.up_bytes ||
+-                meta[il].dn_bytes != d.dn_bytes || (ggml_type) meta[il].gu_type != d.gu_type ||
+-                (ggml_type) meta[il].dn_type != d.dn_type) {
++                meta[il].dn_bytes != d.dn_bytes || static_cast<ggml_type>(meta[il].gu_type) != d.gu_type ||
++                static_cast<ggml_type>(meta[il].dn_type) != d.dn_type) {
+                 close(fd);
+                 return false;
+             }
+         }
++        // For split checkpoints, q4pack reuse is disabled unless explicitly verified
++        // (q4pack is built from a specific single-file GGUF; shard offsets differ)
++        if (num_shards > 1) {
++            if (verbose) {
++                fprintf(stderr, "smol: .q4pack sidecar ignored for split GGUF (shard layout differs)\n");
++            }
++            close(fd);
++            return false;
++        }
+         if (pack_fd >= 0) close(pack_fd);
+         pack_fd   = fd;
+         pack_hdr  = hdr;
+@@ -137,17 +170,17 @@ public:
+             const int n_slots = groups[g].n_slots;
+             std::vector<std::pair<float, std::pair<int, int>>> cands;
+             for (int il = 0; il < n_layers; ++il) {
+-                if (layers[il].group != (int) g || pack_meta[il].count == 0) continue;
++                if (layers[il].group != static_cast<int>(g) || pack_meta[il].count == 0) continue;
+                 float lsum = 0.0f;
+-                for (int e = 0; e < n_experts; ++e) lsum += pack_mass[(size_t) il * n_experts + e];
++                for (int e = 0; e < n_experts; ++e) lsum += pack_mass[static_cast<size_t>(il) * n_experts + e];
+                 const float inv = lsum > 0.0f ? (1.0f / lsum) : 1.0f;
+                 for (uint32_t r = 0; r < pack_meta[il].count; ++r) {
+-                    const int ex = pack_r2e[(size_t) il * n_experts + r];
+-                    cands.push_back({pack_mass[(size_t) il * n_experts + ex] * inv, {il, (int) r}});
++                    const int ex = pack_r2e[static_cast<size_t>(il) * n_experts + r];
++                    cands.push_back({pack_mass[static_cast<size_t>(il) * n_experts + ex] * inv, {il, static_cast<int>(r)}});
+                 }
+             }
+             std::sort(cands.begin(), cands.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+-            const int take = std::min((int) cands.size(), std::max(1, (n_slots * pct_use) / 100));
++            const int take = std::min(static_cast<int>(cands.size()), std::max(1, (n_slots * pct_use) / 100));
+             for (int i = 0; i < take; ++i) {
+                 const int il = cands[i].second.first;
+                 const int r  = cands[i].second.second;
+@@ -162,14 +195,14 @@ public:
+         size_t total_warm = 0;
+         size_t total_bytes = 0;
+         for (int il = 0; il < n_layers; ++il) {
+-            const int cnt = std::min(layer_take[il], (int) pack_meta[il].count);
++            const int cnt = std::min(layer_take[il], static_cast<int>(pack_meta[il].count));
+             if (cnt <= 0) continue;
+             auto & gr = groups[layers[il].group];
+             WarmLayerJob wj;
+             wj.il = il; wj.count = cnt; wj.slots.resize(cnt);
+             for (int r = 0; r < cnt; ++r) {
+-                const int ex = pack_r2e[(size_t) il * n_experts + r];
+-                const int64_t key = (int64_t) il * n_experts + ex;
++                const int ex = pack_r2e[static_cast<size_t>(il) * n_experts + r];
++                const int64_t key = static_cast<int64_t>(il) * n_experts + ex;
+                 const int vic = gr.lru.front();
+                 if (gr.key_of[vic] >= 0) {
+                     gr.slot_of.erase(gr.key_of[vic]);
+@@ -182,8 +215,8 @@ public:
+                 gr.lru.splice(gr.lru.end(), gr.lru, gr.pos[vic]);
+                 wj.slots[r] = vic;
+             }
+-            total_warm  += (size_t) cnt;
+-            total_bytes += (size_t) cnt * gr.stride;
++            total_warm  += static_cast<size_t>(cnt);
++            total_bytes += static_cast<size_t>(cnt) * gr.stride;
+             wjobs.push_back(std::move(wj));
+         }
+ 
+@@ -197,22 +230,22 @@ public:
+                 const auto & gr = groups[layers[wj.il].group];
+                 const size_t stride = gr.stride;
+                 const int chunk = 16;
+-                stage.resize((size_t) chunk * stride);
++                stage.resize(static_cast<size_t>(chunk) * stride);
+                 for (int r0 = 0; r0 < wj.count; r0 += chunk) {
+                     const int n = std::min(chunk, wj.count - r0);
+-                    const size_t nbytes = (size_t) n * stride;
+-                    const off_t foff = (off_t) (m.data_off + (uint64_t) r0 * stride);
+-                    if (pread(fd, stage.data(), nbytes, foff) != (ssize_t) nbytes) continue;
++                    const size_t nbytes = static_cast<size_t>(n) * stride;
++                    const off_t foff = static_cast<off_t>(m.data_off + static_cast<uint64_t>(r0) * stride);
++                    if (pread(fd, stage.data(), nbytes, foff) != static_cast<ssize_t>(nbytes)) continue;
+                     for (int j = 0; j < n; ++j) {
+                         const int sl = wj.slots[r0 + j];
+-                        const uint8_t * p = stage.data() + (size_t) j * stride;
+-                        memcpy((uint8_t *) gr.gu_bank.contents + (size_t) sl * gr.gu_bytes, p, gr.gu_bytes);
++                        const uint8_t * p = stage.data() + static_cast<size_t>(j) * stride;
++                        memcpy(static_cast<uint8_t *>(gr.gu_bank.contents) + static_cast<size_t>(sl) * gr.gu_bytes, p, gr.gu_bytes);
+                         p += gr.gu_bytes;
+                         if (gr.split_gu) {
+-                            memcpy((uint8_t *) gr.up_bank.contents + (size_t) sl * gr.up_bytes, p, gr.up_bytes);
++                            memcpy(static_cast<uint8_t *>(gr.up_bank.contents) + static_cast<size_t>(sl) * gr.up_bytes, p, gr.up_bytes);
+                             p += gr.up_bytes;
+                         }
+-                        memcpy((uint8_t *) gr.dn_bank.contents + (size_t) sl * gr.dn_bytes, p, gr.dn_bytes);
++                        memcpy(static_cast<uint8_t *>(gr.dn_bank.contents) + static_cast<size_t>(sl) * gr.dn_bytes, p, gr.dn_bytes);
+                     }
+                 }
+             }
+@@ -229,17 +262,17 @@ public:
+     // Read a single expert from .q4pack (1 contiguous pread) if present; returns false if caller should fall back to GGUF.
+     bool read_expert_from_pack(int il, int ex, uint8_t * gu_dst, uint8_t * up_dst, uint8_t * dn_dst) const {
+         if (pack_fd < 0) return false;
+-        const int32_t r = pack_rank[(size_t) il * n_experts + ex];
++        const int32_t r = pack_rank[static_cast<size_t>(il) * n_experts + ex];
+         if (r < 0) return false;
+         const auto & m = pack_meta[il];
+-        const size_t stride = (size_t) (m.gu_bytes + m.up_bytes + m.dn_bytes);
++        const size_t stride = static_cast<size_t>(m.gu_bytes + m.up_bytes + m.dn_bytes);
+         std::vector<uint8_t> tmp(stride);
+-        const off_t foff = (off_t) (m.data_off + (uint64_t) r * stride);
+-        if (pread(pack_fd, tmp.data(), stride, foff) != (ssize_t) stride) return false;
++        const off_t foff = static_cast<off_t>(m.data_off + static_cast<uint64_t>(r) * stride);
++        if (pread(pack_fd, tmp.data(), stride, foff) != static_cast<ssize_t>(stride)) return false;
+         const uint8_t * p = tmp.data();
+-        memcpy(gu_dst, p, (size_t) m.gu_bytes); p += m.gu_bytes;
+-        if (m.split_gu && up_dst) { memcpy(up_dst, p, (size_t) m.up_bytes); p += m.up_bytes; }
+-        memcpy(dn_dst, p, (size_t) m.dn_bytes);
++        memcpy(gu_dst, p, static_cast<size_t>(m.gu_bytes)); p += m.gu_bytes;
++        if (m.split_gu && up_dst) { memcpy(up_dst, p, static_cast<size_t>(m.up_bytes)); p += m.up_bytes; }
++        memcpy(dn_dst, p, static_cast<size_t>(m.dn_bytes));
+         return true;
+     }
+ 
+@@ -248,9 +281,9 @@ public:
+         n_layers = n_l;
+         n_experts = n_e;
+         layers = descs;
+-        slot_map = rt.buf((size_t) n_layers * (size_t) n_experts * sizeof(int32_t));
++        slot_map = rt.buf(static_cast<size_t>(n_layers) * static_cast<size_t>(n_experts) * sizeof(int32_t));
+         if (!slot_map) { err = "failed to allocate GPU slot_map"; return false; }
+-        int32_t * smp = (int32_t *) slot_map.contents;
++        int32_t * smp = static_cast<int32_t *>(slot_map.contents);
+         for (int i = 0; i < n_layers * n_experts; ++i) smp[i] = -1;
+ 
+         // Group layers with identical (gu_type, dn_type, gu_bytes, up_bytes, dn_bytes)
+@@ -262,7 +295,7 @@ public:
+                 if (groups[g].gu_type == d.gu_type && groups[g].up_type == d.up_type && groups[g].dn_type == d.dn_type &&
+                     groups[g].gu_bytes == d.gu_bytes && groups[g].up_bytes == d.up_bytes &&
+                     groups[g].dn_bytes == d.dn_bytes) {
+-                    found = (int) g;
++                    found = static_cast<int>(g);
+                     break;
+                 }
+             }
+@@ -276,7 +309,7 @@ public:
+                 gr.up_bytes = d.up_bytes;
+                 gr.dn_bytes = d.dn_bytes;
+                 gr.stride   = d.gu_bytes + d.up_bytes + d.dn_bytes;
+-                found = (int) groups.size();
++                found = static_cast<int>(groups.size());
+                 groups.push_back(std::move(gr));
+                 layer_counts.push_back(0);
+             }
+@@ -287,23 +320,23 @@ public:
+         const size_t budget = cache_mib << 20;
+         size_t total_model_exp = 0;
+         for (size_t g = 0; g < groups.size(); ++g) {
+-            total_model_exp += (size_t) layer_counts[g] * (size_t) n_experts * groups[g].stride;
++            total_model_exp += static_cast<size_t>(layer_counts[g]) * static_cast<size_t>(n_experts) * groups[g].stride;
+         }
+ 
+         size_t used = 0;
+         for (size_t g = 0; g < groups.size(); ++g) {
+             auto & gr = groups[g];
+-            const size_t full_bytes = (size_t) layer_counts[g] * (size_t) n_experts * gr.stride;
+-            const double share = total_model_exp > 0 ? (double) full_bytes / (double) total_model_exp : 1.0;
+-            const size_t g_budget = std::min(full_bytes, (size_t) ((double) budget * share));
+-            gr.n_slots = std::max(std::min(n_experts, 32), (int) (g_budget / std::max<size_t>(1, gr.stride)));
++            const size_t full_bytes = static_cast<size_t>(layer_counts[g]) * static_cast<size_t>(n_experts) * gr.stride;
++            const double share = total_model_exp > 0 ? static_cast<double>(full_bytes) / static_cast<double>(total_model_exp) : 1.0;
++            const size_t g_budget = std::min(full_bytes, static_cast<size_t>(static_cast<double>(budget) * share));
++            gr.n_slots = std::max(std::min(n_experts, 32), static_cast<int>(g_budget / std::max<size_t>(1, gr.stride)));
+             gr.n_slots = std::min(gr.n_slots, layer_counts[g] * n_experts);
+ 
+             // Only mlock expert cache when small (<=2048 MiB); on 8 GB Macs wiring >3.5 GB triggers swap throttling!
+             const bool pin_exp = (cache_mib <= 2048);
+-            gr.gu_bank = rt.buf_vm((size_t) gr.n_slots * gr.gu_bytes, pin_exp);
+-            if (gr.split_gu) gr.up_bank = rt.buf_vm((size_t) gr.n_slots * gr.up_bytes, pin_exp);
+-            gr.dn_bank = rt.buf_vm((size_t) gr.n_slots * gr.dn_bytes, pin_exp);
++            gr.gu_bank = rt.buf_vm(static_cast<size_t>(gr.n_slots) * gr.gu_bytes, pin_exp);
++            if (gr.split_gu) gr.up_bank = rt.buf_vm(static_cast<size_t>(gr.n_slots) * gr.up_bytes, pin_exp);
++            gr.dn_bank = rt.buf_vm(static_cast<size_t>(gr.n_slots) * gr.dn_bytes, pin_exp);
+             if (!gr.gu_bank || !gr.dn_bank || (gr.split_gu && !gr.up_bank)) {
+                 err = "failed to allocate Metal expert cache banks";
+                 return false;
+@@ -314,13 +347,13 @@ public:
+             gr.pos.resize(gr.n_slots);
+             gr.lfu_score.assign(gr.n_slots, 0.0f);
+             for (int s = 0; s < gr.n_slots; ++s) gr.pos[s] = gr.lru.insert(gr.lru.end(), s);
+-            used += (size_t) gr.n_slots * gr.stride;
++            used += static_cast<size_t>(gr.n_slots) * gr.stride;
+ 
+             if (verbose) {
+                 fprintf(stderr, "smol: expert group %zu (%s+%s, %d layers): %d/%d slots (%.1f MiB)\n",
+                         g, ggml_type_name(gr.gu_type), ggml_type_name(gr.dn_type),
+                         layer_counts[g], gr.n_slots, layer_counts[g] * n_experts,
+-                        (double) gr.n_slots * gr.stride / 1048576.0);
++                        static_cast<double>(gr.n_slots) * gr.stride / 1048576.0);
+             }
+         }
+         if (verbose) {
+@@ -331,7 +364,7 @@ public:
+     }
+ 
+     // Fetch experts ex[0..n) for layer il into RAM banks; supports zero-CPU MTLIOCommandQueue -> MTLSharedEvent!
+-    void fetch(MetalRuntime & rt, IOPool & io, int fd_nocache, int il,
++    void fetch(MetalRuntime & rt, IOPool & io, int il,
+                const int * ex, int n, int32_t * slots, Stats & st,
+                uint64_t * out_io_ev = nullptr, id<MTLIOCommandBuffer> * out_iocb = nullptr) {
+         if (out_io_ev) *out_io_ev = 0;
+@@ -342,7 +375,7 @@ public:
+         std::vector<char> pinned(gr.n_slots, 0);
+         std::vector<int> miss;
+         for (int i = 0; i < n; ++i) {
+-            const int64_t key = (int64_t) il * n_experts + ex[i];
++            const int64_t key = static_cast<int64_t>(il) * n_experts + ex[i];
+             auto it = gr.slot_of.find(key);
+             if (it != gr.slot_of.end()) {
+                 slots[i] = it->second;
+@@ -357,7 +390,7 @@ public:
+         }
+         if (miss.empty()) return;
+ 
+-        struct MtlIOJob { uint64_t off; size_t len; id<MTLBuffer> buf; size_t dst_off; };
++        struct MtlIOJob { uint64_t off; size_t len; id<MTLBuffer> buf; size_t dst_off; int shard_idx; };
+         std::vector<MtlIOJob> mjobs;
+         std::vector<IOPool::Job> jobs;
+ 
+@@ -365,7 +398,7 @@ public:
+         // while sorted multi-threaded pread (IOPool, USER_INITIATED) handles large prefill batches!
+         // Optional override: SMOL_PF_IO=1 forces MTLIO for prefill too; SMOL_PF_IO=2 uses fd_cached (OS page cache).
+         static const int pf_io_mode = getenv("SMOL_PF_IO") ? atoi(getenv("SMOL_PF_IO")) : 0;
+-        const bool use_mtlio_batch = rt.use_mtlio && rt.io_queue && rt.io_file &&
++        const bool use_mtlio_batch = rt.use_mtlio &&
+                                      (((int) miss.size() <= 8) || pf_io_mode == 1);
+ 
+         struct PackJob { int il, ex, vic; uint64_t off; size_t stride; };
+@@ -385,7 +418,7 @@ public:
+             }
+             if (vic < 0) vic = 0;
+ 
+-            const int64_t key = (int64_t) il * n_experts + ex[idx];
++            const int64_t key = static_cast<int64_t>(il) * n_experts + ex[idx];
+             int32_t * smp = slot_map_ptr();
+             if (gr.key_of[vic] >= 0) {
+                 gr.slot_of.erase(gr.key_of[vic]);
+@@ -403,22 +436,32 @@ public:
+ 
+             const int32_t pr = (pack_fd >= 0) ? pack_rank[key] : -1;
+             if (pr >= 0) {
+-                pjobs.push_back({il, ex[idx], vic, pack_meta[il].data_off + (uint64_t) pr * gr.stride, gr.stride});
++                pjobs.push_back({il, ex[idx], vic, pack_meta[il].data_off + static_cast<uint64_t>(pr) * gr.stride, gr.stride});
+                 continue;
+             }
+ 
+-            auto enqueue = [&](uint64_t off, size_t len, id<MTLBuffer> b, size_t dst_off) {
++            auto enqueue = [&](uint64_t off, size_t len, id<MTLBuffer> b, size_t dst_off, int shard_idx) {
+                 if (use_mtlio_batch) {
+-                    mjobs.push_back({off, len, b, dst_off});
++                    mjobs.push_back({off, len, b, dst_off, shard_idx});
+                 } else {
+-                    jobs.push_back({fd_nocache, off, len, (uint8_t *) b.contents + dst_off, nullptr});
++                    // Use shard-specific fd for split GGUF
++                    int fd = (shard_idx >= 0 && shard_idx < num_shards) ? shard_fd_nocache[shard_idx] : (shard_fd_nocache.empty() ? -1 : shard_fd_nocache[0]);
++                    if (fd >= 0) {
++                        jobs.push_back({fd, off, len, static_cast<uint8_t *>(b.contents) + dst_off, nullptr});
++                    }
+                 }
+             };
+-            enqueue(d.gu_off + (uint64_t) ex[idx] * d.gu_bytes, d.gu_bytes, gr.gu_bank, (size_t) vic * gr.gu_bytes);
++
++            // Get correct shard for each tensor component
++            int gu_shard = d.gu_shard;
++            int up_shard = d.up_shard;
++            int dn_shard = d.dn_shard;
++
++            enqueue(d.gu_off + static_cast<uint64_t>(ex[idx]) * d.gu_bytes, d.gu_bytes, gr.gu_bank, static_cast<size_t>(vic) * gr.gu_bytes, gu_shard);
+             if (gr.split_gu) {
+-                enqueue(d.up_off + (uint64_t) ex[idx] * d.up_bytes, d.up_bytes, gr.up_bank, (size_t) vic * gr.up_bytes);
++                enqueue(d.up_off + static_cast<uint64_t>(ex[idx]) * d.up_bytes, d.up_bytes, gr.up_bank, static_cast<size_t>(vic) * gr.up_bytes, up_shard);
+             }
+-            enqueue(d.dn_off + (uint64_t) ex[idx] * d.dn_bytes, d.dn_bytes, gr.dn_bank, (size_t) vic * gr.dn_bytes);
++            enqueue(d.dn_off + static_cast<uint64_t>(ex[idx]) * d.dn_bytes, d.dn_bytes, gr.dn_bank, static_cast<size_t>(vic) * gr.dn_bytes, dn_shard);
+         }
+ 
+         const double t0 = now_s();
+@@ -430,33 +473,62 @@ public:
+                 std::vector<uint8_t> tmp(gr.stride);
+                 for (size_t i = tid; i < pjobs.size(); i += nt) {
+                     const auto & pj = pjobs[i];
+-                    if (pread(fd, tmp.data(), pj.stride, (off_t) pj.off) != (ssize_t) pj.stride) continue;
++                    if (pread(fd, tmp.data(), pj.stride, static_cast<off_t>(pj.off)) != static_cast<ssize_t>(pj.stride)) continue;
+                     const uint8_t * p = tmp.data();
+-                    memcpy((uint8_t *) gr.gu_bank.contents + (size_t) pj.vic * gr.gu_bytes, p, gr.gu_bytes); p += gr.gu_bytes;
++                    memcpy(static_cast<uint8_t *>(gr.gu_bank.contents) + static_cast<size_t>(pj.vic) * gr.gu_bytes, p, gr.gu_bytes); p += gr.gu_bytes;
+                     if (gr.split_gu) {
+-                        memcpy((uint8_t *) gr.up_bank.contents + (size_t) pj.vic * gr.up_bytes, p, gr.up_bytes); p += gr.up_bytes;
++                        memcpy(static_cast<uint8_t *>(gr.up_bank.contents) + static_cast<size_t>(pj.vic) * gr.up_bytes, p, gr.up_bytes); p += gr.up_bytes;
+                     }
+-                    memcpy((uint8_t *) gr.dn_bank.contents + (size_t) pj.vic * gr.dn_bytes, p, gr.dn_bytes);
++                    memcpy(static_cast<uint8_t *>(gr.dn_bank.contents) + static_cast<size_t>(pj.vic) * gr.dn_bytes, p, gr.dn_bytes);
+                 }
+             });
+         }
+         if (use_mtlio_batch && !mjobs.empty()) {
+-            std::sort(mjobs.begin(), mjobs.end(), [](const MtlIOJob & a, const MtlIOJob & b) { return a.off < b.off; });
++            // Group MTLIO jobs by shard and submit to each shard's MTLIO queue
+             if (@available(macOS 13.0, *)) {
+-                id<MTLIOCommandBuffer> iocb = [rt.io_queue commandBuffer];
++                std::map<int, std::vector<MtlIOJob>> jobs_by_shard;
+                 for (const auto & mj : mjobs) {
+-                    [iocb loadBuffer:mj.buf offset:mj.dst_off size:mj.len
+-                        sourceHandle:rt.io_file sourceHandleOffset:mj.off];
++                    jobs_by_shard[mj.shard_idx].push_back(mj);
++                }
++                std::vector<id<MTLIOCommandBuffer>> iocbs;
++                std::vector<uint64_t> ev_seqs;
++                for (const auto & [shard_idx, shard_jobs] : jobs_by_shard) {
++                    if (shard_idx < 0 || shard_idx >= static_cast<int>(io_shards.size())) continue;
++                    MTLIOShard * shard_io = io_shards[shard_idx];
++                    if (!shard_io || !shard_io->io_queue) continue;
++
++                    // Sort jobs within each shard by file offset for sequential NVMe access
++                    std::vector<MtlIOJob> sorted_jobs = shard_jobs;
++                    std::sort(sorted_jobs.begin(), sorted_jobs.end(), [](const MtlIOJob & a, const MtlIOJob & b) { return a.off < b.off; });
++
++                    id<MTLIOCommandBuffer> iocb = [shard_io->io_queue commandBuffer];
++                    for (const auto & mj : sorted_jobs) {
++                        [iocb loadBuffer:mj.buf offset:mj.dst_off size:mj.len
++                            sourceHandle:shard_io->io_file sourceHandleOffset:mj.off];
++                    }
++                    iocbs.push_back(iocb);
++
++                    if (shard_io->ev_io && out_io_ev) {
++                        const uint64_t seq = ++shard_io->ev_io_seq;
++                        [iocb signalEvent:shard_io->ev_io value:seq];
++                        ev_seqs.push_back(seq);
++                    } else {
++                        ev_seqs.push_back(0);
++                    }
+                 }
+-                if (rt.use_mtlio_event && out_io_ev && rt.ev_io) {
+-                    const uint64_t seq = ++rt.ev_io_seq;
+-                    [iocb signalEvent:rt.ev_io value:seq];
++                // Commit all command buffers
++                for (auto & iocb : iocbs) {
+                     [iocb commit];
+-                    *out_io_ev = seq;
+-                    if (out_iocb) *out_iocb = iocb;
++                }
++                // For cross-shard MTLIO, always wait for all shards to complete.
++                // Async event (out_io_ev) is only supported for single-shard MTLIO.
++                if (out_io_ev && ev_seqs.size() == 1) {
++                    *out_io_ev = ev_seqs[0];
++                    if (out_iocb && !iocbs.empty()) *out_iocb = iocbs[0];
+                 } else {
+-                    [iocb commit];
+-                    [iocb waitUntilCompleted];
++                    for (auto & iocb : iocbs) {
++                        [iocb waitUntilCompleted];
++                    }
+                 }
+             }
+         } else if (!jobs.empty()) {
+@@ -468,13 +540,13 @@ public:
+ 
+     // Fetch multiple (layer, expert) pairs across all layers in ONE sorted parallel NVMe burst!
+     // Used by Speculative 1-CB Exact-Dominant Decode (SMOL_GPU_ROUTE=3) on dominant-miss retry.
+-    void fetch_multi(MetalRuntime & rt, IOPool & io, int fd_nocache,
++    void fetch_multi(MetalRuntime & rt, IOPool & io,
+                      const std::vector<std::pair<int, int>> & pairs, Stats & st) {
+         if (pairs.empty()) return;
+         std::vector<std::vector<char>> pinned(groups.size());
+         for (size_t g = 0; g < groups.size(); ++g) pinned[g].assign(groups[g].n_slots, 0);
+ 
+-        struct MtlIOJob { uint64_t off; size_t len; id<MTLBuffer> buf; size_t dst_off; };
++        struct MtlIOJob { uint64_t off; size_t len; id<MTLBuffer> buf; size_t dst_off; int shard_idx; };
+         std::vector<MtlIOJob> mjobs;
+         std::vector<IOPool::Job> jobs;
+         std::vector<std::pair<int, int>> misses;
+@@ -483,7 +555,7 @@ public:
+         for (const auto & [il, ex] : pairs) {
+             const auto & d = layers[il];
+             auto & gr = groups[d.group];
+-            const int64_t key = (int64_t) il * n_experts + ex;
++            const int64_t key = static_cast<int64_t>(il) * n_experts + ex;
+             auto it = gr.slot_of.find(key);
+             if (it != gr.slot_of.end()) {
+                 pinned[d.group][it->second] = 1;
+@@ -497,14 +569,14 @@ public:
+         std::sort(misses.begin(), misses.end());
+         misses.erase(std::unique(misses.begin(), misses.end()), misses.end());
+ 
+-        const bool use_mtlio_batch = rt.use_mtlio && rt.io_queue && rt.io_file && ((int) misses.size() <= 8);
++        const bool use_mtlio_batch = rt.use_mtlio && ((int) misses.size() <= 8);
+         int32_t * smp = slot_map_ptr();
+ 
+         for (const auto & [il, ex] : misses) {
+             const auto & d = layers[il];
+             auto & gr = groups[d.group];
+             auto & pin = pinned[d.group];
+-            const int64_t key = (int64_t) il * n_experts + ex;
++            const int64_t key = static_cast<int64_t>(il) * n_experts + ex;
+             if (gr.slot_of.count(key)) continue;
+ 
+             int vic = -1;
+@@ -533,31 +605,48 @@ public:
+             st.misses++;
+             st.bytes_read += gr.stride;
+ 
+-            auto enqueue = [&](uint64_t off, size_t len, id<MTLBuffer> b, size_t dst_off) {
++            auto enqueue = [&](uint64_t off, size_t len, id<MTLBuffer> b, size_t dst_off, int shard_idx) {
+                 if (use_mtlio_batch) {
+-                    mjobs.push_back({off, len, b, dst_off});
++                    mjobs.push_back({off, len, b, dst_off, shard_idx});
+                 } else {
+-                    jobs.push_back({fd_nocache, off, len, (uint8_t *) b.contents + dst_off, nullptr});
++                    int fd = (shard_idx >= 0 && shard_idx < num_shards) ? shard_fd_nocache[shard_idx] : (shard_fd_nocache.empty() ? -1 : shard_fd_nocache[0]);
++                    if (fd >= 0) {
++                        jobs.push_back({fd, off, len, static_cast<uint8_t *>(b.contents) + dst_off, nullptr});
++                    }
+                 }
+             };
+-            enqueue(d.gu_off + (uint64_t) ex * d.gu_bytes, d.gu_bytes, gr.gu_bank, (size_t) vic * gr.gu_bytes);
++            enqueue(d.gu_off + static_cast<uint64_t>(ex) * d.gu_bytes, d.gu_bytes, gr.gu_bank, static_cast<size_t>(vic) * gr.gu_bytes, d.gu_shard);
+             if (gr.split_gu) {
+-                enqueue(d.up_off + (uint64_t) ex * d.up_bytes, d.up_bytes, gr.up_bank, (size_t) vic * gr.up_bytes);
++                enqueue(d.up_off + static_cast<uint64_t>(ex) * d.up_bytes, d.up_bytes, gr.up_bank, static_cast<size_t>(vic) * gr.up_bytes, d.up_shard);
+             }
+-            enqueue(d.dn_off + (uint64_t) ex * d.dn_bytes, d.dn_bytes, gr.dn_bank, (size_t) vic * gr.dn_bytes);
++            enqueue(d.dn_off + static_cast<uint64_t>(ex) * d.dn_bytes, d.dn_bytes, gr.dn_bank, static_cast<size_t>(vic) * gr.dn_bytes, d.dn_shard);
+         }
+ 
+         const double t0 = now_s();
+         if (use_mtlio_batch && !mjobs.empty()) {
+-            std::sort(mjobs.begin(), mjobs.end(), [](const MtlIOJob & a, const MtlIOJob & b) { return a.off < b.off; });
++            // Group MTLIO jobs by shard and submit to each shard's MTLIO queue
+             if (@available(macOS 13.0, *)) {
+-                id<MTLIOCommandBuffer> iocb = [rt.io_queue commandBuffer];
++                std::map<int, std::vector<MtlIOJob>> jobs_by_shard;
+                 for (const auto & mj : mjobs) {
+-                    [iocb loadBuffer:mj.buf offset:mj.dst_off size:mj.len
+-                        sourceHandle:rt.io_file sourceHandleOffset:mj.off];
++                    jobs_by_shard[mj.shard_idx].push_back(mj);
++                }
++                for (const auto & [shard_idx, shard_jobs] : jobs_by_shard) {
++                    if (shard_idx < 0 || shard_idx >= static_cast<int>(io_shards.size())) continue;
++                    MTLIOShard * shard_io = io_shards[shard_idx];
++                    if (!shard_io || !shard_io->io_queue) continue;
++
++                    // Sort jobs within each shard by file offset for sequential NVMe access
++                    std::vector<MtlIOJob> sorted_jobs = shard_jobs;
++                    std::sort(sorted_jobs.begin(), sorted_jobs.end(), [](const MtlIOJob & a, const MtlIOJob & b) { return a.off < b.off; });
++
++                    id<MTLIOCommandBuffer> iocb = [shard_io->io_queue commandBuffer];
++                    for (const auto & mj : sorted_jobs) {
++                        [iocb loadBuffer:mj.buf offset:mj.dst_off size:mj.len
++                            sourceHandle:shard_io->io_file sourceHandleOffset:mj.off];
++                    }
++                    [iocb commit];
++                    [iocb waitUntilCompleted];
+                 }
+-                [iocb commit];
+-                [iocb waitUntilCompleted];
+             }
+         } else if (!jobs.empty()) {
+             std::sort(jobs.begin(), jobs.end(), [](const IOPool::Job & a, const IOPool::Job & b) { return a.off < b.off; });
+@@ -569,7 +658,7 @@ public:
+     // Update LFU/LRU for an expert hit recorded by GPU-side routing
+     void touch_hit(int il, int ex) {
+         auto & gr = groups[layers[il].group];
+-        const int64_t key = (int64_t) il * n_experts + ex;
++        const int64_t key = static_cast<int64_t>(il) * n_experts + ex;
+         auto it = gr.slot_of.find(key);
+         if (it == gr.slot_of.end()) return;
+         const int s = it->second;
+@@ -580,7 +669,7 @@ public:
+     // Install a pre-read expert from CPU staging memory into an evicted cache slot (called while GPU is idle)
+     void install_staged(int il, int ex, const uint8_t * gu_src, const uint8_t * up_src, const uint8_t * dn_src) {
+         auto & gr = groups[layers[il].group];
+-        const int64_t key = (int64_t) il * n_experts + ex;
++        const int64_t key = static_cast<int64_t>(il) * n_experts + ex;
+         if (gr.slot_of.count(key)) return; // already cached
+         int vic = -1;
+         float best_sc = 1e30f;
+@@ -595,11 +684,11 @@ public:
+             gr.slot_of.erase(gr.key_of[vic]);
+             if (smp) smp[gr.key_of[vic]] = -1;
+         }
+-        memcpy((uint8_t *) gr.gu_bank.contents + (size_t) vic * gr.gu_bytes, gu_src, gr.gu_bytes);
++        memcpy(static_cast<uint8_t *>(gr.gu_bank.contents) + static_cast<size_t>(vic) * gr.gu_bytes, gu_src, gr.gu_bytes);
+         if (gr.split_gu && up_src) {
+-            memcpy((uint8_t *) gr.up_bank.contents + (size_t) vic * gr.up_bytes, up_src, gr.up_bytes);
++            memcpy(static_cast<uint8_t *>(gr.up_bank.contents) + static_cast<size_t>(vic) * gr.up_bytes, up_src, gr.up_bytes);
+         }
+-        memcpy((uint8_t *) gr.dn_bank.contents + (size_t) vic * gr.dn_bytes, dn_src, gr.dn_bytes);
++        memcpy(static_cast<uint8_t *>(gr.dn_bank.contents) + static_cast<size_t>(vic) * gr.dn_bytes, dn_src, gr.dn_bytes);
+         gr.key_of[vic] = key;
+         gr.slot_of[key] = vic;
+         if (smp) smp[key] = vic;
+@@ -608,4 +697,4 @@ public:
+     }
+ };
+ 
+-} // namespace smol
++} // namespace smol
+\ No newline at end of file
+diff --git a/src/core/gguf_utils.h b/src/core/gguf_utils.h
+index c8d5604..b8cec56 100644
+--- a/src/core/gguf_utils.h
++++ b/src/core/gguf_utils.h
+@@ -11,6 +11,10 @@
+ #include <unistd.h>
+ #include <unordered_map>
+ #include <vector>
++#include <utility>
++#include <memory>
++#include <algorithm>
++#include <filesystem>
+ 
+ namespace smol {
+ 
+@@ -18,31 +22,42 @@ struct TensorInfo {
+     std::string name;
+     ggml_type   type = GGML_TYPE_F32;
+     int64_t     ne[4] = {1, 1, 1, 1};
+-    uint64_t    file_off = 0; // byte offset in GGUF file
++    uint64_t    file_off = 0; // byte offset in GGUF file (shard-relative)
+     size_t      nbytes = 0;
+     size_t      row_bytes = 0;
+     size_t      buf_off = 0;  // offset inside resident Metal buffer (if resident)
+     bool        resident = false;
++    int         shard_idx = 0; // which shard owns this tensor
+ 
+     bool ok() const { return nbytes > 0; }
+ };
+ 
+-struct GGUFFile {
++struct GGUFShard {
+     gguf_context * ctx = nullptr;
+     ggml_context * meta = nullptr;
+     uint64_t       data_off = 0;
+     int            fd_nocache = -1;
+     int            fd_cached = -1;
+-    std::unordered_map<std::string, TensorInfo> tensors;
++    std::string    path;
++
++    GGUFShard() = default;
++    GGUFShard(const GGUFShard &) = delete;
++    GGUFShard & operator=(const GGUFShard &) = delete;
++    GGUFShard(GGUFShard && other) noexcept
++        : ctx(std::exchange(other.ctx, nullptr)), meta(std::exchange(other.meta, nullptr)),
++          data_off(other.data_off), fd_nocache(std::exchange(other.fd_nocache, -1)),
++          fd_cached(std::exchange(other.fd_cached, -1)), path(std::move(other.path)) {}
++    GGUFShard & operator=(GGUFShard &&) = delete;
+ 
+-    ~GGUFFile() {
++    ~GGUFShard() {
+         if (meta) ggml_free(meta);
+         if (ctx)  gguf_free(ctx);
+         if (fd_nocache >= 0) close(fd_nocache);
+         if (fd_cached >= 0)  close(fd_cached);
+     }
+ 
+-    bool open(const std::string & path, std::string & err) {
++    bool open(const std::string & p, std::string & err) {
++        path = p;
+         gguf_init_params gp = { /*no_alloc=*/true, &meta };
+         ctx = gguf_init_from_file(path.c_str(), gp);
+         if (!ctx) { err = "failed to parse GGUF: " + path; return false; }
+@@ -57,106 +72,385 @@ struct GGUFFile {
+ #if defined(F_NOCACHE)
+         fcntl(fd_nocache, F_NOCACHE, 1);
+ #endif
+-        const int64_t nt = gguf_get_n_tensors(ctx);
+-        tensors.reserve((size_t) nt * 2);
+-        for (int64_t i = 0; i < nt; ++i) {
+-            const char * name = gguf_get_tensor_name(ctx, i);
+-            ggml_tensor * t = ggml_get_tensor(meta, name);
+-            if (!t) continue;
+-            TensorInfo ti;
+-            ti.name = name;
+-            ti.type = t->type;
+-            for (int d = 0; d < 4; ++d) ti.ne[d] = t->ne[d];
+-            ti.file_off  = data_off + gguf_get_tensor_offset(ctx, i);
+-            ti.nbytes    = ggml_nbytes(t);
+-            ti.row_bytes = ggml_row_size(t->type, t->ne[0]);
+-            tensors[ti.name] = ti;
++        return true;
++    }
++
++    int64_t n_tensors() const { return ctx ? gguf_get_n_tensors(ctx) : 0; }
++    const char * tensor_name(int64_t i) const { return ctx ? gguf_get_tensor_name(ctx, i) : nullptr; }
++    ggml_tensor * get_tensor(ggml_context * meta, int64_t i) const {
++        const char * name = tensor_name(i);
++        return name ? ggml_get_tensor(meta, name) : nullptr;
++    }
++    uint64_t tensor_offset(int64_t i) const { return ctx ? gguf_get_tensor_offset(ctx, i) : 0; }
++};
++
++struct GGUFFile {
++    // Shard 0 is authoritative for model metadata (general.*, tokenizer.*, etc.)
++    std::vector<GGUFShard> shards;
++    std::unordered_map<std::string, TensorInfo> tensors;
++    std::vector<std::string> shard_paths; // for backward compat / debugging
++
++    ~GGUFFile() = default;
++
++    // Open a single-file GGUF (backward compatible)
++    bool open(const std::string & path, std::string & err) {
++        shard_paths = {path};
++        return open_shards(shard_paths, err);
++    }
++
++    // Open split GGUF: shard_paths[0] is metadata shard (authoritative)
++    bool open_shards(const std::vector<std::string> & paths, std::string & err) {
++        shards.clear();
++        tensors.clear();
++        shard_paths = paths;
++        auto fail = [&]() {
++            shards.clear();
++            tensors.clear();
++            shard_paths.clear();
++            return false;
++        };
++        if (shard_paths.empty()) { err = "no shard paths provided"; return fail(); }
++        shards.resize(shard_paths.size());
++
++        // Phase 1: Open all shards
++        for (size_t si = 0; si < shard_paths.size(); ++si) {
++            if (!shards[si].open(shard_paths[si], err)) return fail();
+         }
++
++        // Phase 2: Validate shard indices are contiguous and complete
++        for (size_t si = 0; si < shards.size(); ++si) {
++            auto & shard = shards[si];
++
++            const char * keys[] = {"split.shard_index", "split.shard_count", "split.no", "split.count"};
++            for (int k = 0; k < 4; ++k) {
++                const int64_t id = gguf_find_key(shard.ctx, keys[k]);
++                if (id < 0) continue;
++                int64_t value;
++                switch (gguf_get_kv_type(shard.ctx, id)) {
++                    case GGUF_TYPE_UINT16: value = gguf_get_val_u16(shard.ctx, id); break;
++                    case GGUF_TYPE_INT16:  value = gguf_get_val_i16(shard.ctx, id); break;
++                    case GGUF_TYPE_UINT32: value = gguf_get_val_u32(shard.ctx, id); break;
++                    case GGUF_TYPE_INT32:  value = gguf_get_val_i32(shard.ctx, id); break;
++                    default:
++                        err = "invalid type for " + std::string(keys[k]);
++                        return fail();
++                }
++                const int64_t expected = k % 2 == 0 ? static_cast<int64_t>(si) : static_cast<int64_t>(shards.size());
++                if (value != expected) {
++                    err = "shard metadata mismatch for " + std::string(keys[k]);
++                    return fail();
++                }
++            }
++        }
++
++        // Phase 3: Build unified tensor index from all shards
++        tensors.clear();
++        tensors.reserve(8192);
++
++        for (size_t si = 0; si < shards.size(); ++si) {
++            auto & shard = shards[si];
++            const int64_t nt = shard.n_tensors();
++            for (int64_t i = 0; i < nt; ++i) {
++                const char * name = shard.tensor_name(i);
++                if (!name) continue;
++                ggml_tensor * t = shard.get_tensor(shard.meta, i);
++                if (!t) continue;
++
++                TensorInfo ti;
++                ti.name = name;
++                ti.type = t->type;
++                for (int d = 0; d < 4; ++d) ti.ne[d] = t->ne[d];
++                ti.file_off  = shard.data_off + shard.tensor_offset(i);
++                ti.nbytes    = ggml_nbytes(t);
++                ti.row_bytes = ggml_row_size(t->type, t->ne[0]);
++                ti.shard_idx = static_cast<int>(si);
++
++                // Check for duplicate tensor names across shards
++                auto it = tensors.find(ti.name);
++                if (it != tensors.end()) {
++                    err = "duplicate tensor '" + ti.name + "' found in shard " + std::to_string(si) +
++                          " (already in shard " + std::to_string(it->second.shard_idx) + ")";
++                    return fail();
++                }
++                tensors[ti.name] = ti;
++            }
++        }
++
++        // Phase 4: Validate structural metadata consistency across shards
++        // Shard 0 is authoritative; other shards must not contradict structural keys
++        const GGUFShard * ms = meta_shard();
++        if (ms && ms->ctx) {
++            // Check for structural metadata keys that must be consistent
++            const char * structural_keys[] = {
++                "general.architecture",
++                "general.quantization_version",
++                "embedding_length",
++                "block_count",
++                "attention.head_count",
++                "attention.head_count_kv",
++                "expert_count",
++                "expert_used_count",
++                "hyper_connection.count",
++                "ssm.conv_kernel",
++                "ssm.inner_size",
++                "ssm.state_size",
++                "ssm.time_step_rank",
++                "ssm.group_count",
++                nullptr
++            };
++            for (int ki = 0; structural_keys[ki]; ++ki) {
++                const char * key = structural_keys[ki];
++                int64_t ms_kid = gguf_find_key(ms->ctx, key);
++                if (ms_kid < 0) continue;
++                std::string ms_val;
++                if (gguf_get_kv_type(ms->ctx, ms_kid) == GGUF_TYPE_STRING) {
++                    ms_val = gguf_get_val_str(ms->ctx, ms_kid);
++                } else if (gguf_get_kv_type(ms->ctx, ms_kid) == GGUF_TYPE_UINT32) {
++                    ms_val = std::to_string(gguf_get_val_u32(ms->ctx, ms_kid));
++                } else if (gguf_get_kv_type(ms->ctx, ms_kid) == GGUF_TYPE_INT32) {
++                    ms_val = std::to_string(gguf_get_val_i32(ms->ctx, ms_kid));
++                }
++                for (size_t si = 1; si < shards.size(); ++si) {
++                    int64_t kid = gguf_find_key(shards[si].ctx, key);
++                    if (kid >= 0) {
++                        std::string shard_val;
++                        if (gguf_get_kv_type(shards[si].ctx, kid) == GGUF_TYPE_STRING) {
++                            shard_val = gguf_get_val_str(shards[si].ctx, kid);
++                        } else if (gguf_get_kv_type(shards[si].ctx, kid) == GGUF_TYPE_UINT32) {
++                            shard_val = std::to_string(gguf_get_val_u32(shards[si].ctx, kid));
++                        } else if (gguf_get_kv_type(shards[si].ctx, kid) == GGUF_TYPE_INT32) {
++                            shard_val = std::to_string(gguf_get_val_i32(shards[si].ctx, kid));
++                        }
++                        if (shard_val != ms_val) {
++                            err = "metadata mismatch for '" + std::string(key) +
++                                  "': shard 0 has '" + ms_val + "' but shard " + std::to_string(si) + " has '" + shard_val + "'";
++                            return fail();
++                        }
++                    }
++                }
++            }
++        }
++
+         return true;
+     }
+ 
++    // Discover split GGUF shards from a base path
++    // Supports patterns: model-00001-of-00003.gguf, model.part1.gguf, model-001.gguf
++    static std::vector<std::string> discover_shards(const std::string & base_path) {
++        std::vector<std::string> shards;
++
++        // Extract filename from path to avoid matching dashes in directory names
++        std::string filename = base_path;
++        size_t slash_pos = filename.find_last_of("/\\");
++        if (slash_pos != std::string::npos) {
++            filename = filename.substr(slash_pos + 1);
++        }
++
++        // Check if it's already a shard pattern (contains -NNNNN-of-NNNNN)
++        // Find the "-of-" pattern and then the preceding dash
++        std::string base = filename;
++        size_t of_pos = base.find("-of-");
++        if (of_pos != std::string::npos) {
++            // Find the dash before "-of-"
++            size_t dash_pos = base.rfind('-', of_pos - 1);
++            if (dash_pos != std::string::npos) {
++                base = base.substr(0, dash_pos);
++            }
++        }
++
++        // Remove .gguf extension if present
++        if (base.size() > 5 && base.compare(base.size() - 5, 5, ".gguf") == 0) {
++            base.resize(base.size() - 5);
++        }
++
++        // Get directory path
++        std::string dir = base_path;
++        size_t last_slash = dir.find_last_of("/\\");
++        if (last_slash != std::string::npos) {
++            dir = dir.substr(0, last_slash + 1);
++        } else {
++            dir = "";
++        }
++
++        // Try common split patterns
++        std::vector<std::string> patterns = {
++            dir + base + "-%05d-of-%05d.gguf",  // llama.cpp style: model-00001-of-00003.gguf
++            dir + base + ".part%d.gguf",         // model.part1.gguf
++            dir + base + "-%03d.gguf",           // model-001.gguf
++            dir + base + ".%d.gguf",             // model.1.gguf
++        };
++
++        for (const auto & pattern : patterns) {
++            // Find max shard count by probing
++            for (int max_shards = 1; max_shards <= 64; ++max_shards) {
++                shards.clear();
++                bool all_exist = true;
++                for (int i = 1; i <= max_shards; ++i) {
++                    char buf[512];
++                    snprintf(buf, sizeof(buf), pattern.c_str(), i, max_shards);
++                    std::string path = buf;
++                    if (std::filesystem::exists(path)) {
++                        shards.push_back(path);
++                    } else {
++                        all_exist = false;
++                        break;
++                    }
++                }
++                if (all_exist && !shards.empty()) {
++                    return shards;
++                }
++            }
++        }
++
++        // Fallback: single file
++        if (std::filesystem::exists(base_path)) {
++            return {base_path};
++        }
++        return {};
++    }
++
++    int num_shards() const { return static_cast<int>(shards.size()); }
++    bool is_split() const { return shards.size() > 1; }
++
+     const TensorInfo * find(const std::string & name) const {
+         auto it = tensors.find(name);
+         return it != tensors.end() ? &it->second : nullptr;
+     }
+ 
++    // Get shard for a tensor
++    const GGUFShard * get_shard(const TensorInfo & ti) const {
++        if (ti.shard_idx >= 0 && ti.shard_idx < static_cast<int>(shards.size())) {
++            return &shards[ti.shard_idx];
++        }
++        return nullptr;
++    }
++    const GGUFShard * get_shard(const std::string & name) const {
++        const TensorInfo * ti = find(name);
++        return ti ? get_shard(*ti) : nullptr;
++    }
++    const GGUFShard * get_shard(int idx) const {
++        if (idx >= 0 && idx < static_cast<int>(shards.size())) return &shards[idx];
++        return nullptr;
++    }
++    // Shard 0 is authoritative for metadata
++    const GGUFShard * meta_shard() const { return shards.empty() ? nullptr : &shards[0]; }
++
++    // Metadata access (always from shard 0)
+     std::string get_str(const std::string & key, const std::string & def = "") const {
+-        int64_t id = gguf_find_key(ctx, key.c_str());
+-        return id >= 0 ? std::string(gguf_get_val_str(ctx, id)) : def;
++        const GGUFShard * ms = meta_shard();
++        if (!ms || !ms->ctx) return def;
++        int64_t id = gguf_find_key(ms->ctx, key.c_str());
++        return id >= 0 ? std::string(gguf_get_val_str(ms->ctx, id)) : def;
+     }
+ 
+     uint32_t get_u32(const std::string & key, uint32_t def = 0) const {
+-        int64_t id = gguf_find_key(ctx, key.c_str());
++        const GGUFShard * ms = meta_shard();
++        if (!ms || !ms->ctx) return def;
++        int64_t id = gguf_find_key(ms->ctx, key.c_str());
+         if (id < 0) return def;
+-        switch (gguf_get_kv_type(ctx, id)) {
+-            case GGUF_TYPE_UINT32: return gguf_get_val_u32(ctx, id);
+-            case GGUF_TYPE_INT32:  return (uint32_t) gguf_get_val_i32(ctx, id);
+-            case GGUF_TYPE_UINT64: return (uint32_t) gguf_get_val_u64(ctx, id);
++        switch (gguf_get_kv_type(ms->ctx, id)) {
++            case GGUF_TYPE_UINT32: return gguf_get_val_u32(ms->ctx, id);
++            case GGUF_TYPE_INT32:  return static_cast<uint32_t>(gguf_get_val_i32(ms->ctx, id));
++            case GGUF_TYPE_UINT64: return static_cast<uint32_t>(gguf_get_val_u64(ms->ctx, id));
+             default:               return def;
+         }
+     }
+ 
+     float get_f32(const std::string & key, float def = 0.0f) const {
+-        int64_t id = gguf_find_key(ctx, key.c_str());
+-        return id >= 0 ? gguf_get_val_f32(ctx, id) : def;
++        const GGUFShard * ms = meta_shard();
++        if (!ms || !ms->ctx) return def;
++        int64_t id = gguf_find_key(ms->ctx, key.c_str());
++        return id >= 0 ? gguf_get_val_f32(ms->ctx, id) : def;
+     }
+ 
+     std::vector<uint32_t> get_u32_arr(const std::string & key) const {
+         std::vector<uint32_t> out;
+-        int64_t id = gguf_find_key(ctx, key.c_str());
+-        if (id < 0 || gguf_get_kv_type(ctx, id) != GGUF_TYPE_ARRAY) return out;
+-        const size_t n = gguf_get_arr_n(ctx, id);
+-        const gguf_type et = gguf_get_arr_type(ctx, id);
+-        const void * d = gguf_get_arr_data(ctx, id);
++        const GGUFShard * ms = meta_shard();
++        if (!ms || !ms->ctx) return out;
++        int64_t id = gguf_find_key(ms->ctx, key.c_str());
++        if (id < 0 || gguf_get_kv_type(ms->ctx, id) != GGUF_TYPE_ARRAY) return out;
++        const size_t n = gguf_get_arr_n(ms->ctx, id);
++        const gguf_type et = gguf_get_arr_type(ms->ctx, id);
++        const void * d = gguf_get_arr_data(ms->ctx, id);
+         out.resize(n);
+         if (et == GGUF_TYPE_UINT32) {
+             memcpy(out.data(), d, n * sizeof(uint32_t));
+         } else if (et == GGUF_TYPE_INT32) {
+-            const int32_t * p = (const int32_t *) d;
+-            for (size_t i = 0; i < n; ++i) out[i] = (uint32_t) p[i];
++            const int32_t * p = static_cast<const int32_t *>(d);
++            for (size_t i = 0; i < n; ++i) out[i] = static_cast<uint32_t>(p[i]);
+         } else if (et == GGUF_TYPE_UINT64) {
+-            const uint64_t * p = (const uint64_t *) d;
+-            for (size_t i = 0; i < n; ++i) out[i] = (uint32_t) p[i];
++            const uint64_t * p = static_cast<const uint64_t *>(d);
++            for (size_t i = 0; i < n; ++i) out[i] = static_cast<uint32_t>(p[i]);
+         }
+         return out;
+     }
+ 
+     std::vector<uint64_t> get_u64_arr(const std::string & key) const {
+         std::vector<uint64_t> out;
+-        int64_t id = gguf_find_key(ctx, key.c_str());
+-        if (id < 0 || gguf_get_kv_type(ctx, id) != GGUF_TYPE_ARRAY) return out;
+-        const size_t n = gguf_get_arr_n(ctx, id);
+-        const gguf_type et = gguf_get_arr_type(ctx, id);
+-        const void * d = gguf_get_arr_data(ctx, id);
++        const GGUFShard * ms = meta_shard();
++        if (!ms || !ms->ctx) return out;
++        int64_t id = gguf_find_key(ms->ctx, key.c_str());
++        if (id < 0 || gguf_get_kv_type(ms->ctx, id) != GGUF_TYPE_ARRAY) return out;
++        const size_t n = gguf_get_arr_n(ms->ctx, id);
++        const gguf_type et = gguf_get_arr_type(ms->ctx, id);
++        const void * d = gguf_get_arr_data(ms->ctx, id);
+         out.resize(n);
+         if (et == GGUF_TYPE_UINT64) {
+             memcpy(out.data(), d, n * sizeof(uint64_t));
+         } else if (et == GGUF_TYPE_INT64) {
+-            const int64_t * p = (const int64_t *) d;
+-            for (size_t i = 0; i < n; ++i) out[i] = (uint64_t) p[i];
++            const int64_t * p = static_cast<const int64_t *>(d);
++            for (size_t i = 0; i < n; ++i) out[i] = static_cast<uint64_t>(p[i]);
+         } else if (et == GGUF_TYPE_UINT32) {
+-            const uint32_t * p = (const uint32_t *) d;
+-            for (size_t i = 0; i < n; ++i) out[i] = (uint64_t) p[i];
++            const uint32_t * p = static_cast<const uint32_t *>(d);
++            for (size_t i = 0; i < n; ++i) out[i] = static_cast<uint64_t>(p[i]);
+         }
+         return out;
+     }
+ 
+-    // Lazy SSD row reader + dequantizer to FP32 (for token_embd and Qwen4's 20.5B Engram/PLE table!).
++    // Overflow-safe bounds check for tensor reads
++    static bool check_bounds(const TensorInfo & ti, int64_t row, int n_rows, uint64_t * out_off, size_t * out_len) {
++        if (row < 0 || row >= ti.ne[1]) return false;
++        if (n_rows <= 0) return false;
++        if (row + n_rows > ti.ne[1]) return false;
++
++        // Check overflow: row * row_bytes + n_rows * row_bytes
++        const uint64_t rb = ti.row_bytes;
++        const uint64_t row_u = static_cast<uint64_t>(row);
++        const uint64_t n_rows_u = static_cast<uint64_t>(n_rows);
++
++        if (row_u > UINT64_MAX / rb) return false;
++        const uint64_t base_off = row_u * rb;
++        if (n_rows_u > UINT64_MAX / rb) return false;
++        const uint64_t total_bytes = n_rows_u * rb;
++        if (base_off > UINT64_MAX - total_bytes) return false;
++        if (base_off + total_bytes > ti.nbytes) return false;
++
++        if (out_off) *out_off = ti.file_off + base_off;
++        if (out_len) *out_len = static_cast<size_t>(total_bytes);
++        return true;
++    }
++
++    // Lazy SSD row reader + dequantizer to FP32 (for token_embd and Qwen4's 20.5B Engram/PLE table!)
+     bool read_rows_f32(const TensorInfo & ti, const int32_t * row_ids, int n_rows,
+                        float * dst_f32, float scale = 1.0f, uint64_t * bytes_out = nullptr) const {
+         const int64_t row_elems = ti.ne[0];
+         const size_t  rb = ti.row_bytes;
+         std::vector<uint8_t> raw(rb);
+         const auto to_f = ggml_get_type_traits(ti.type)->to_float;
++
++        const GGUFShard * shard = get_shard(ti);
++        if (!shard) return false;
++        int fd = shard->fd_cached;
++
+         for (int i = 0; i < n_rows; ++i) {
+             int64_t r = row_ids[i];
+             if (r < 0 || r >= ti.ne[1]) r = 0;
+-            const off_t off = (off_t) (ti.file_off + (uint64_t) r * rb);
+-            if (pread(fd_cached, raw.data(), rb, off) != (ssize_t) rb) return false;
+-            float * out = dst_f32 + (size_t) i * (size_t) row_elems;
++            const off_t off = static_cast<off_t>(ti.file_off + static_cast<uint64_t>(r) * rb);
++            if (pread(fd, raw.data(), rb, off) != static_cast<ssize_t>(rb)) return false;
++            float * out = dst_f32 + static_cast<size_t>(i) * static_cast<size_t>(row_elems);
+             if (ti.type == GGML_TYPE_F32) memcpy(out, raw.data(), rb);
+             else if (to_f)                to_f(raw.data(), out, row_elems);
+-            else                          memset(out, 0, (size_t) row_elems * sizeof(float));
++            else                          memset(out, 0, static_cast<size_t>(row_elems) * sizeof(float));
+             if (scale != 1.0f) {
+                 for (int64_t c = 0; c < row_elems; ++c) out[c] *= scale;
+             }
+@@ -165,36 +459,81 @@ struct GGUFFile {
+         return true;
+     }
+ 
+-    // Parallel lazy SSD row reader + dequantizer to FP32 (for Qwen4's 16-head Engram/PLE table!).
++    // Parallel lazy SSD row reader + dequantizer to FP32 (for Qwen4's 16-head Engram/PLE table!)
+     template <typename PoolT>
+     bool read_rows_f32_parallel(PoolT & pool, const TensorInfo & ti, const int32_t * row_ids, int n_rows,
+                                 float * dst_f32, float scale = 1.0f, uint64_t * bytes_out = nullptr) const {
+         if (n_rows <= 2) return read_rows_f32(ti, row_ids, n_rows, dst_f32, scale, bytes_out);
++
+         const int64_t row_elems = ti.ne[0];
+         const size_t  rb = ti.row_bytes;
+-        std::vector<uint8_t> raw((size_t) n_rows * rb);
++        std::vector<uint8_t> raw(static_cast<size_t>(n_rows) * rb);
+         std::vector<typename PoolT::Job> jobs;
+-        jobs.reserve((size_t) n_rows);
++        jobs.reserve(static_cast<size_t>(n_rows));
++
++        const GGUFShard * shard = get_shard(ti);
++        if (!shard) return false;
++        int fd = shard->fd_cached;
++
+         for (int i = 0; i < n_rows; ++i) {
+             int64_t r = row_ids[i];
+             if (r < 0 || r >= ti.ne[1]) r = 0;
+-            jobs.push_back({fd_cached, ti.file_off + (uint64_t) r * rb, rb, raw.data() + (size_t) i * rb, nullptr});
++            jobs.push_back({fd, ti.file_off + static_cast<uint64_t>(r) * rb, rb, raw.data() + static_cast<size_t>(i) * rb, nullptr});
+         }
+         if (!pool.run_all(jobs)) return false;
++
+         const auto to_f = ggml_get_type_traits(ti.type)->to_float;
+         for (int i = 0; i < n_rows; ++i) {
+-            const uint8_t * src = raw.data() + (size_t) i * rb;
+-            float * out = dst_f32 + (size_t) i * (size_t) row_elems;
++            const uint8_t * src = raw.data() + static_cast<size_t>(i) * rb;
++            float * out = dst_f32 + static_cast<size_t>(i) * static_cast<size_t>(row_elems);
+             if (ti.type == GGML_TYPE_F32) memcpy(out, src, rb);
+             else if (to_f)                to_f(src, out, row_elems);
+-            else                          memset(out, 0, (size_t) row_elems * sizeof(float));
++            else                          memset(out, 0, static_cast<size_t>(row_elems) * sizeof(float));
+             if (scale != 1.0f) {
+                 for (int64_t c = 0; c < row_elems; ++c) out[c] *= scale;
+             }
+         }
+-        if (bytes_out) *bytes_out += (uint64_t) n_rows * rb;
++        if (bytes_out) *bytes_out += static_cast<uint64_t>(n_rows) * rb;
++        return true;
++    }
++
++    // Raw read from tensor's shard (for expert cache loading, etc.)
++    // Returns bytes read, or 0 on failure
++    size_t read_tensor_raw(const TensorInfo & ti, uint64_t offset, void * dst, size_t len) const {
++        if (offset + len > ti.nbytes) return 0;
++        const GGUFShard * shard = get_shard(ti);
++        if (!shard) return 0;
++        const off_t off = static_cast<off_t>(ti.file_off + offset);
++        const ssize_t r = pread(shard->fd_nocache, dst, len, off);
++        return r == static_cast<ssize_t>(len) ? len : 0;
++    }
++
++    // Read contiguous expert data from its shard(s) (gate+up+down)
++    bool read_expert_contiguous(const TensorInfo & ti_gu, const TensorInfo * ti_up,
++                                const TensorInfo & ti_dn, int expert_idx,
++                                uint8_t * gu_dst, uint8_t * up_dst, uint8_t * dn_dst) const {
++        const size_t gu_bytes = ti_gu.nbytes / ti_gu.ne[1];
++        const size_t dn_bytes = ti_dn.nbytes / ti_dn.ne[1];
++        const size_t up_bytes = ti_up ? (ti_up->nbytes / ti_up->ne[1]) : 0;
++
++        const uint64_t gu_off = ti_gu.file_off + static_cast<uint64_t>(expert_idx) * gu_bytes;
++        const uint64_t dn_off = ti_dn.file_off + static_cast<uint64_t>(expert_idx) * dn_bytes;
++
++        const GGUFShard * shard_gu = get_shard(ti_gu);
++        const GGUFShard * shard_dn = get_shard(ti_dn);
++        if (!shard_gu || !shard_dn) return false;
++
++        if (pread(shard_gu->fd_nocache, gu_dst, gu_bytes, static_cast<off_t>(gu_off)) != static_cast<ssize_t>(gu_bytes)) return false;
++        if (pread(shard_dn->fd_nocache, dn_dst, dn_bytes, static_cast<off_t>(dn_off)) != static_cast<ssize_t>(dn_bytes)) return false;
++
++        if (ti_up) {
++            const uint64_t up_off = ti_up->file_off + static_cast<uint64_t>(expert_idx) * up_bytes;
++            const GGUFShard * shard_up = get_shard(*ti_up);
++            if (!shard_up) return false;
++            if (pread(shard_up->fd_nocache, up_dst, up_bytes, static_cast<off_t>(up_off)) != static_cast<ssize_t>(up_bytes)) return false;
++        }
+         return true;
+     }
+ };
+ 
+-} // namespace smol
++} // namespace smol
+\ No newline at end of file
+diff --git a/src/core/metal_runtime.h b/src/core/metal_runtime.h
+index 408c311..d8a617f 100644
+--- a/src/core/metal_runtime.h
++++ b/src/core/metal_runtime.h
+@@ -25,9 +25,43 @@
+ #include <unistd.h>
+ #include <unordered_map>
+ #include <vector>
++#include <memory>
++#include <algorithm>
+ 
+ namespace smol {
+ 
++// Per-shard MTLIO handles (declared in namespace for visibility)
++struct MTLIOShard {
++    id<MTLIOCommandQueue> io_queue = nil;
++    id<MTLIOFileHandle>   io_file = nil;
++    id<MTLSharedEvent>    ev_io = nil;
++    uint64_t              ev_io_seq = 0;
++    std::string           path; // for debugging
++
++    MTLIOShard() = default;
++    MTLIOShard(MTLIOShard && other) noexcept
++        : io_queue(other.io_queue), io_file(other.io_file), ev_io(other.ev_io),
++          ev_io_seq(other.ev_io_seq), path(std::move(other.path)) {
++        other.io_queue = nil;
++        other.io_file = nil;
++        other.ev_io = nil;
++    }
++    MTLIOShard & operator=(MTLIOShard && other) noexcept {
++        if (this != &other) {
++            io_queue = other.io_queue;
++            io_file = other.io_file;
++            ev_io = other.ev_io;
++            ev_io_seq = other.ev_io_seq;
++            path = std::move(other.path);
++            other.io_queue = nil;
++            other.io_file = nil;
++            other.ev_io = nil;
++        }
++        return *this;
++    }
++    ~MTLIOShard() = default;
++};
++
+ static inline double now_s() {
+     using clk = std::chrono::steady_clock;
+     return std::chrono::duration<double>(clk::now().time_since_epoch()).count();
+@@ -86,7 +120,7 @@ public:
+ 
+     bool run_all(std::vector<Job> & jobs) {
+         if (jobs.empty()) return true;
+-        std::atomic<int> c((int) jobs.size());
++        std::atomic<int> c(static_cast<int>(jobs.size()));
+         for (auto & j : jobs) j.counter = &c;
+         submit_batch(jobs, true);
+         wait(&c);
+@@ -111,9 +145,9 @@ private:
+             }
+             size_t got = 0;
+             while (got < j.len) {
+-                const ssize_t r = pread(j.fd, j.dst + got, j.len - got, (off_t) (j.off + got));
++                const ssize_t r = pread(j.fd, j.dst + got, j.len - got, static_cast<off_t>(j.off + got));
+                 if (r <= 0) { failed = true; break; }
+-                got += (size_t) r;
++                got += static_cast<size_t>(r);
+             }
+             if (j.counter && j.counter->fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                 std::lock_guard<std::mutex> l(m);
+@@ -134,10 +168,9 @@ struct MetalRuntime {
+     id<MTLDevice>         dev = nil;
+     id<MTLCommandQueue>   queue = nil;
+     id<MTLLibrary>        lib = nil;
+-    id<MTLIOCommandQueue> io_queue = nil;
+-    id<MTLIOFileHandle>   io_file = nil;
+-    id<MTLSharedEvent>    ev_io = nil;
+-    uint64_t              ev_io_seq = 0;
++
++    // Per-shard MTLIO (shard 0 is metadata shard, may not have MTLIO if single-file)
++    std::vector<MTLIOShard> io_shards;
+ 
+     bool use_mtlio       = !getenv("SMOL_MTLIO")       || atoi(getenv("SMOL_MTLIO")) != 0;
+     bool use_mtlio_event = !getenv("SMOL_MTLIO_EVENT") || atoi(getenv("SMOL_MTLIO_EVENT")) != 0;
+@@ -161,26 +194,11 @@ struct MetalRuntime {
+         queue = [dev newCommandQueue];
+         if (!queue) { err = "failed to create Metal command queue"; return false; }
+ 
+-        ev_io = [dev newSharedEvent];
+-        ev_io.signaledValue = 0;
+-
++        // Initialize MTLIO for each shard that has a valid path
+         if (use_mtlio && !model_path.empty()) {
+             if (@available(macOS 13.0, *)) {
+-                NSError * ioe = nil;
+-                MTLIOCommandQueueDescriptor * iod = [MTLIOCommandQueueDescriptor new];
+-                iod.type = MTLIOCommandQueueTypeConcurrent;
+-                iod.priority = MTLIOPriorityHigh;
+-                io_queue = [dev newIOCommandQueueWithDescriptor:iod error:&ioe];
+-                if (io_queue) {
+-                    NSURL * url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:model_path.c_str()]];
+-                    io_file = [dev newIOFileHandleWithURL:url error:&ioe];
+-                }
+-                if (!io_queue || !io_file) {
+-                    io_queue = nil; io_file = nil; use_mtlio = false;
+-                } else if (verbose) {
+-                    fprintf(stderr, "smol: MTLIOCommandQueue active (concurrent, high priority, SharedEvent=%d)\n",
+-                            use_mtlio_event ? 1 : 0);
+-                }
++                // For backward compat, model_path might be single file or first shard
++                // Actual shard paths will be set via init_mtlio_shards()
+             } else {
+                 use_mtlio = false;
+             }
+@@ -191,7 +209,7 @@ struct MetalRuntime {
+         NSError * e = nil;
+         for (const auto & sp : shader_paths) {
+             NSString * s = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:sp.c_str()]
+-                                                     encoding:NSUTF8StringEncoding error:&e];
++                                             encoding:NSUTF8StringEncoding error:&e];
+             if (!s) { err = "cannot read Metal shader: " + sp; return false; }
+             src += s.UTF8String;
+             src += "\n";
+@@ -209,13 +227,60 @@ struct MetalRuntime {
+         return true;
+     }
+ 
++    // Initialize per-shard MTLIO handles (call after GGUFFile is opened)
++    bool init_mtlio_shards(const std::vector<std::string> & shard_paths, bool verbose, std::string & err) {
++        if (!use_mtlio || shard_paths.empty()) return true;
++        if (!(@available(macOS 13.0, *))) { use_mtlio = false; return true; }
++
++        io_shards.clear();
++        io_shards.resize(shard_paths.size());
++
++        for (size_t si = 0; si < shard_paths.size(); ++si) {
++            auto & shard = io_shards[si];
++            shard.path = shard_paths[si];
++
++            NSError * ioe = nil;
++            MTLIOCommandQueueDescriptor * iod = [MTLIOCommandQueueDescriptor new];
++            iod.type = MTLIOCommandQueueTypeConcurrent;
++            iod.priority = MTLIOPriorityHigh;
++            shard.io_queue = [dev newIOCommandQueueWithDescriptor:iod error:&ioe];
++            if (shard.io_queue) {
++                NSURL * url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:shard_paths[si].c_str()]];
++                shard.io_file = [dev newIOFileHandleWithURL:url error:&ioe];
++            }
++            if (!shard.io_queue || !shard.io_file) {
++                shard.io_queue = nil;
++                shard.io_file = nil;
++                if (verbose) {
++                    fprintf(stderr, "smol: MTLIO unavailable for shard %zu (%s), falling back to pread\n", si, shard_paths[si].c_str());
++                }
++            } else {
++                shard.ev_io = [dev newSharedEvent];
++                shard.ev_io.signaledValue = 0;
++                if (verbose) {
++                    fprintf(stderr, "smol: MTLIOCommandQueue active for shard %zu (concurrent, high priority, SharedEvent=%d)\n",
++                            si, use_mtlio_event ? 1 : 0);
++                }
++            }
++        }
++        return true;
++    }
++
++    // Get MTLIO shard for a tensor (by shard index)
++    MTLIOShard * get_io_shard(int shard_idx) {
++        if (shard_idx >= 0 && shard_idx < static_cast<int>(io_shards.size())) {
++            return &io_shards[shard_idx];
++        }
++        return nullptr;
++    }
++
+     id<MTLBuffer> buf(size_t bytes) {
+         size_t sz = std::max<size_t>(bytes, 16);
+         return [dev newBufferWithLength:sz options:MTLResourceStorageModeShared];
+     }
+ 
+     id<MTLBuffer> buf_vm(size_t bytes, bool pin) {
+-        const size_t ps = (size_t) getpagesize();
++        const size_t ps = static_cast<size_t>(getpagesize());
+         const size_t sz = (std::max<size_t>(bytes, ps) + ps - 1) & ~(ps - 1);
+         void * p = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+         if (p == MAP_FAILED) return nil;
+@@ -250,9 +315,9 @@ struct MetalRuntime {
+ 
+     static MVParams mv_params(ggml_type t, int64_t ne00) {
+         switch (t) {
+-            case GGML_TYPE_F32:     return {std::min(4, (int) (ne00 + 127) / 128), 2, 32 * 4 * 2, true,  (ne00 % 4 == 0) ? "_4" : ""};
+-            case GGML_TYPE_F16:     return {std::min(4, (int) (ne00 + 127) / 128), 2, 32 * 4 * 2, true,  (ne00 % 4 == 0) ? "_4" : ""};
+-            case GGML_TYPE_BF16:    return {std::min(4, (int) (ne00 + 127) / 128), 2, 32 * 4 * 2, true,  ""};
++            case GGML_TYPE_F32:     return {std::min(4, static_cast<int>((ne00 + 127) / 128)), 2, 32 * 4 * 2, true,  (ne00 % 4 == 0) ? "_4" : ""};
++            case GGML_TYPE_F16:     return {std::min(4, static_cast<int>((ne00 + 127) / 128)), 2, 32 * 4 * 2, true,  (ne00 % 4 == 0) ? "_4" : ""};
++            case GGML_TYPE_BF16:    return {std::min(4, static_cast<int>((ne00 + 127) / 128)), 2, 32 * 4 * 2, true,  ""};
+             case GGML_TYPE_Q8_0:    return {4, 2, 32 * 4 * 2, true,  ""};
+             case GGML_TYPE_Q4_0:    return {2, 4, 0,          false, ""};
+             case GGML_TYPE_Q4_1:    return {2, 4, 0,          false, ""};
+@@ -284,7 +349,7 @@ struct MetalRuntime {
+         auto it = pso.find(key);
+         if (it != pso.end()) return it->second;
+         MTLFunctionConstantValues * cv = [MTLFunctionConstantValues new];
+-        int16_t v_nsg = (int16_t) nsg, one = 1;
++        int16_t v_nsg = static_cast<int16_t>(nsg), one = 1;
+         bool v_split = split;
+         [cv setConstantValue:&v_nsg   type:MTLDataTypeShort atIndex:FC_MUL_MV + 0];
+         [cv setConstantValue:&one     type:MTLDataTypeShort atIndex:FC_MUL_MV + 2];
+@@ -309,7 +374,7 @@ struct MetalRuntime {
+     id<MTLComputePipelineState> fast_mv_pso[GGML_TYPE_COUNT] = {};
+ 
+     id<MTLComputePipelineState> pipe_mv(ggml_type t, int nsg, const char * suffix) {
+-        if (suffix[0] == '\0' && (int) t < (int) GGML_TYPE_COUNT && !mv_params(t, 2048).row_grid) {
++        if (suffix[0] == '\0' && static_cast<int>(t) < static_cast<int>(GGML_TYPE_COUNT) && !mv_params(t, 2048).row_grid) {
+             if (!fast_mv_pso[t]) {
+                 const std::string fn = std::string("kernel_mul_mv_") + ggml_type_name(t) + "_f32";
+                 fast_mv_pso[t] = pipe_mv_named(fn, nsg);
+@@ -354,9 +419,9 @@ struct MetalRuntime {
+                     int32_t ne12; uint64_t nb10, nb11, nb12, nb13;
+                     int32_t ne0, ne1; int16_t r2, r3;
+                 } a = {
+-                    (int32_t) ne00, 1, row, row * (size_t) ne01, row * (size_t) ne01,
+-                    1, 4, (uint64_t) ne00 * 4, (uint64_t) ne00 * T * 4, (uint64_t) ne00 * T * 4,
+-                    (int32_t) ne01, T, 1, 1
++                    static_cast<int32_t>(ne00), 1, row, row * static_cast<size_t>(ne01), row * static_cast<size_t>(ne01),
++                    1, 4, static_cast<uint64_t>(ne00) * 4, static_cast<uint64_t>(ne00) * T * 4, static_cast<uint64_t>(ne00) * T * 4,
++                    static_cast<int32_t>(ne01), T, 1, 1
+                 };
+                 [enc setComputePipelineState:ps_mm];
+                 [enc setBytes:&a length:sizeof(a) atIndex:0];
+@@ -375,9 +440,9 @@ struct MetalRuntime {
+             int32_t ne10, ne11, ne12; uint64_t nb10, nb11, nb12, nb13;
+             int32_t ne0, ne1, nr0; int16_t r2, r3;
+         } a = {
+-            (int32_t) ne00, (int32_t) ne01, 1, ggml_type_size(t), row, row * (size_t) ne01, row * (size_t) ne01,
+-            (int32_t) ne00, T, 1, 4, (uint64_t) ne00 * 4, (uint64_t) ne00 * T * 4, (uint64_t) ne00 * T * 4,
+-            (int32_t) ne01, T, p.nr0, 1, 1
++            static_cast<int32_t>(ne00), static_cast<int32_t>(ne01), 1, ggml_type_size(t), row, row * static_cast<size_t>(ne01), row * static_cast<size_t>(ne01),
++            static_cast<int32_t>(ne00), T, 1, 4, static_cast<uint64_t>(ne00) * 4, static_cast<uint64_t>(ne00) * T * 4, static_cast<uint64_t>(ne00) * T * 4,
++            static_cast<int32_t>(ne01), T, p.nr0, 1, 1
+         };
+         [enc setComputePipelineState:pipe_mv(t, p.nsg, p.suffix)];
+         [enc setBytes:&a length:sizeof(a) atIndex:0];
+@@ -390,4 +455,4 @@ struct MetalRuntime {
+     }
+ };
+ 
+-} // namespace smol
++} // namespace smol
+\ No newline at end of file
+diff --git a/tools/smol_inspect.cpp b/tools/smol_inspect.cpp
+index 4fed27d..c366b1e 100644
+--- a/tools/smol_inspect.cpp
++++ b/tools/smol_inspect.cpp
+@@ -16,6 +16,10 @@ int main(int argc, char ** argv) {
+         fprintf(stderr, "error: %s\n", err.c_str());
+         return 1;
+     }
++    if (gf.is_split()) {
++        fprintf(stderr, "smol-inspect: split GGUF not supported (use single-file GGUF for budget inspection)\n");
++        return 1;
++    }
+ 
+     const std::string arch = gf.get_str("general.architecture", "unknown");
+     const std::string name = gf.get_str("general.name", "unnamed");
+diff --git a/tools/smol_repack.mm b/tools/smol_repack.mm
+index 9e9105d..e6d87a5 100644
+--- a/tools/smol_repack.mm
++++ b/tools/smol_repack.mm
+@@ -49,6 +49,10 @@ int main(int argc, char ** argv) {
+         fprintf(stderr, "smol-repack: %s\n", err.c_str());
+         return 1;
+     }
++    if (gguf.is_split()) {
++        fprintf(stderr, "smol-repack: split GGUF not supported (requires single-file GGUF for correct expert packing)\n");
++        return 1;
++    }
+ 
+     const std::string arch = gguf.get_str("general.architecture", "qwen4exp");
+     auto k = [&](const std::string & s) { return arch + "." + s; };
+@@ -198,20 +202,22 @@ int main(int argc, char ** argv) {
+         }
+         const uint64_t stride = m.gu_bytes + m.up_bytes + m.dn_bytes;
+         buf.resize((size_t) stride);
++        // Use shard 0 for single-file GGUF (backward compatible)
++        const int fd = gguf.num_shards() > 0 ? gguf.get_shard(0)->fd_nocache : -1;
+         for (uint32_t r = 0; r < m.count; ++r) {
+             const int ex = rank_to_expert[(size_t) il * n_expert + r];
+             uint8_t * dst = buf.data();
+-            if (pread(gguf.fd_nocache, dst, m.gu_bytes, (off_t) (s.gu_off + (uint64_t) ex * m.gu_bytes)) != (ssize_t) m.gu_bytes) {
++            if (fd < 0 || pread(fd, dst, m.gu_bytes, (off_t) (s.gu_off + (uint64_t) ex * m.gu_bytes)) != (ssize_t) m.gu_bytes) {
+                 fprintf(stderr, "smol-repack: pread gate failed L%d E%d\n", il, ex); return 1;
+             }
+             dst += m.gu_bytes;
+             if (s.split_gu) {
+-                if (pread(gguf.fd_nocache, dst, m.up_bytes, (off_t) (s.up_off + (uint64_t) ex * m.up_bytes)) != (ssize_t) m.up_bytes) {
++                if (fd < 0 || pread(fd, dst, m.up_bytes, (off_t) (s.up_off + (uint64_t) ex * m.up_bytes)) != (ssize_t) m.up_bytes) {
+                     fprintf(stderr, "smol-repack: pread up failed L%d E%d\n", il, ex); return 1;
+                 }
+                 dst += m.up_bytes;
+             }
+-            if (pread(gguf.fd_nocache, dst, m.dn_bytes, (off_t) (s.dn_off + (uint64_t) ex * m.dn_bytes)) != (ssize_t) m.dn_bytes) {
++            if (fd < 0 || pread(fd, dst, m.dn_bytes, (off_t) (s.dn_off + (uint64_t) ex * m.dn_bytes)) != (ssize_t) m.dn_bytes) {
+                 fprintf(stderr, "smol-repack: pread down failed L%d E%d\n", il, ex); return 1;
+             }
+             if (fwrite(buf.data(), 1, (size_t) stride, fout) != (size_t) stride) {
+diff --git a/tools/smol_scan.mm b/tools/smol_scan.mm
+index cf09d46..1dd9dcf 100644
+--- a/tools/smol_scan.mm
++++ b/tools/smol_scan.mm
+@@ -32,9 +32,8 @@ static bool dequant_tensor_f32(const smol::GGUFFile & gf, const smol::TensorInfo
+     const int64_t nrows = ti.ne[1] * ti.ne[2] * ti.ne[3];
+     out.resize((size_t) ne0 * (size_t) nrows);
+     std::vector<uint8_t> raw(ti.nbytes);
+-    if (pread(gf.fd_nocache, raw.data(), ti.nbytes, (off_t) ti.file_off) != (ssize_t) ti.nbytes) {
+-        if (pread(gf.fd_cached, raw.data(), ti.nbytes, (off_t) ti.file_off) != (ssize_t) ti.nbytes) return false;
+-    }
++    // Use shard-aware read
++    if (gf.read_tensor_raw(ti, 0, raw.data(), ti.nbytes) != ti.nbytes) return false;
+     const auto to_f = ggml_get_type_traits(ti.type)->to_float;
+     if (ti.type == GGML_TYPE_F32) {
+         memcpy(out.data(), raw.data(), ti.nbytes);
+@@ -81,6 +80,10 @@ int main(int argc, char ** argv) {
+         fprintf(stderr, "error: %s\n", err.c_str());
+         return 1;
+     }
++    if (gf.is_split()) {
++        fprintf(stderr, "smol-scan: split GGUF not supported (use single-file GGUF for comprehensive scanning)\n");
++        return 1;
++    }
+ 
+     const std::string arch = gf.get_str("general.architecture", "qwen4exp");
+     const std::string name = gf.get_str("general.name", "unknown");
+@@ -274,9 +277,10 @@ int main(int argc, char ** argv) {
+             int n_neuron_sampled = 0;
+ 
+             for (int e = 0; e < n_expert; ++e) {
+-                pread(gf.fd_nocache, g_raw.data(), g_eb, (off_t)(t_g->file_off + (uint64_t)e * g_eb));
+-                pread(gf.fd_nocache, u_raw.data(), u_eb, (off_t)(t_u->file_off + (uint64_t)e * u_eb));
+-                pread(gf.fd_nocache, d_raw.data(), d_eb, (off_t)(t_dn->file_off + (uint64_t)e * d_eb));
++                // Use shard-aware read
++                gf.read_tensor_raw(*t_g, static_cast<uint64_t>(e) * g_eb, g_raw.data(), g_eb);
++                gf.read_tensor_raw(*t_u, static_cast<uint64_t>(e) * u_eb, u_raw.data(), u_eb);
++                gf.read_tensor_raw(*t_dn, static_cast<uint64_t>(e) * d_eb, d_raw.data(), d_eb);
+ 
+                 double f2 = 0.0;
+                 uint64_t zeros = 0, elems = 0;
+@@ -399,7 +403,8 @@ int main(int argc, char ** argv) {
+         for (int r0 = 0; r0 < lm_rows; r0 += CHUNK) {
+             const int nr = std::min(CHUNK, lm_rows - r0);
+             const size_t nb = (size_t) nr * tlm->row_bytes;
+-            pread(gf.fd_nocache, raw.data(), nb, (off_t)(tlm->file_off + (uint64_t)r0 * tlm->row_bytes));
++            // Use shard-aware read
++            gf.read_tensor_raw(*tlm, static_cast<uint64_t>(r0) * tlm->row_bytes, raw.data(), nb);
+             for (int i = 0; i < nr; ++i) {
+                 float * dst = blk.data() + (size_t) i * D;
+                 to_f(raw.data() + (size_t) i * tlm->row_bytes, dst, D);
+@@ -463,7 +468,8 @@ int main(int argc, char ** argv) {
+         int64_t z_tot = 0, e_tot = 0;
+         for (int i = 0; i < ns; ++i) {
+             int64_t r = ((int64_t) i * n_rows) / ns;
+-            pread(gf.fd_nocache, raw.data(), tple->row_bytes, (off_t)(tple->file_off + (uint64_t)r * tple->row_bytes));
++            // Use shard-aware read
++            gf.read_tensor_raw(*tple, static_cast<uint64_t>(r) * tple->row_bytes, raw.data(), tple->row_bytes);
+             to_f(raw.data(), frow.data(), D);
+             double s = 0.0;
+             for (int64_t j = 0; j < D; ++j) { s += (double)frow[j]*frow[j]; if (fabsf(frow[j]) < 1e-5f) z_tot++; }
+diff --git a/tools/smol_server.mm b/tools/smol_server.mm
+index fb6b105..8aa2503 100644
+--- a/tools/smol_server.mm
++++ b/tools/smol_server.mm
+@@ -1071,9 +1071,10 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
+                         prompt_text += "<|message_model|><|content_text|>";
+                         prefilled_nothink = true;
+                     } else if (prompt_text.find("<|im_start|>assistant\n") != std::string::npos &&
+-                               prompt_text.find("</think>") == std::string::npos) {
+-                        prompt_text += "<think>\n\n</think>\n\n";
+-                        prefilled_nothink = true;
++                                                   prompt_text.find("</think>") == std::string::npos &&
++                                                   st.eng.arch_name() != "qwen4exp") {
++                                            prompt_text += "\u95ee\u9898\n\n\u56de\u7b54\n\n";
++                                            prefilled_nothink = true;
+                     }
+                 }
+             }
